@@ -1,6 +1,6 @@
 use blind_rsa_signatures::reexports::crypto_bigint::BoxedUint;
 use blind_rsa_signatures::reexports::rand::rng;
-use blind_rsa_signatures::reexports::rsa::RsaPrivateKey;
+use blind_rsa_signatures::reexports::rsa::PrivateKey;
 use blind_rsa_signatures::{Deterministic, KeyPair, PSS, PublicKey, SecretKey, Sha384};
 use hybrid_array::{
     Array,
@@ -316,7 +316,7 @@ async fn public_metadata_tokens() {
     const E_ENC: &[u8] = b"010001";
     const D_ENC: &[u8] = b"4e21356983722aa1adedb084a483401c1127b781aac89eab103e1cfc52215494981d18dd8028566d9d499469c25476358de23821c78a6ae43005e26b394e3051b5ca206aa9968d68cae23b5affd9cbb4cb16d64ac7754b3cdba241b72ad6ddfc000facdb0f0dd03abd4efcfee1730748fcc47b7621182ef8af2eeb7c985349f62ce96ab373d2689baeaea0e28ea7d45f2d605451920ca4ea1f0c08b0f1f6711eaa4b7cca66d58a6b916f9985480f90aca97210685ac7b12d2ec3e30a1c7b97b65a18d38a93189258aa346bf2bc572cd7e7359605c20221b8909d599ed9d38164c9c4abf396f897b9993c1e805e574d704649985b600fa0ced8e5427071d7049d";
     let sk = SecretKey::new(
-        RsaPrivateKey::from_components(
+        PrivateKey::from_components(
             hex_to_boxed_uint(N_ENC),
             hex_to_boxed_uint(E_ENC),
             hex_to_boxed_uint(D_ENC),
