@@ -1,5 +1,6 @@
 use blind_rsa_signatures::reexports::crypto_bigint::BoxedUint;
 use blind_rsa_signatures::reexports::rand::rng;
+use blind_rsa_signatures::reexports::rsa::PrivateKey;
 use blind_rsa_signatures::{Deterministic, KeyPair, PSS, PublicKey, SecretKey, Sha384};
 use hybrid_array::{
     Array,
@@ -19,7 +20,6 @@ use privacypass::{
         public_memory_store::{IssuerMemoryKeyStore, OriginMemoryKeyStore},
     },
 };
-use rsa::PrivateKey;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]

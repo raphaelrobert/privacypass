@@ -31,7 +31,6 @@ http = "1"
 typenum = "1"
 nom = "8"
 tokio = { version = "1", features = ["full"], optional = true }
-rsa = "0.10.0"
 
 [features]
 default = []

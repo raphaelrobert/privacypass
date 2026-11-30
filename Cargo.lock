@@ -960,7 +960,6 @@ dependencies = [
  "p384",
  "privacypass",
  "rand",
- "rsa",
  "serde",
  "serde_json",
  "sha2",
