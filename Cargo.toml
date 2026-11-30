@@ -26,7 +26,7 @@ thiserror = "2"
 tls_codec = { version = "0.5.0", features = ["std", "derive"] }
 voprf = { package = "voprf-ng", version = "=0.6.0", features = ["serde"], optional = true }
 p384 = { version = "0.14.0", default-features = false, features = ["oprf"], optional = true }
-blind-rsa-signatures = { version = "0.18", optional = true }
+blind-rsa-signatures = "0.19"
 http = "1"
 typenum = "1"
 nom = "8"
