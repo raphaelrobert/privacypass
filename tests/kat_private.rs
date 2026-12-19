@@ -11,7 +11,7 @@ use voprf::{Group, Mode, Ristretto255, derive_key};
 use privacypass::{
     auth::authenticate::TokenChallenge,
     common::private::{PrivateCipherSuite, serialize_public_key},
-    private_tokens::{TokenRequest, TokenResponse, server::*},
+    private_tokens::{TokenRequest, TokenResponse, TokenState, server::*},
     test_utils::{nonce_store::MemoryNonceStore, private_memory_store::MemoryKeyStoreVoprf},
 };
 
@@ -78,31 +78,7 @@ pub(crate) async fn evaluate_vector<CS: PrivateCipherSuite>(vector: PrivateToken
     // Server: Create server
     let server = Server::new();
 
-    // Server: Create a new keypair
-    let public_key = server.set_key(&key_store, &vector.sk_s).await.unwrap();
-
-    // KAT: Check public key
-    assert_eq!(serialize_public_key::<CS>(public_key), vector.pk_s);
-
-    // Convert parameters
-    let token_challenge = TokenChallenge::deserialize(vector.token_challenge.as_slice()).unwrap();
-    let challenge_digest: [u8; 32] = token_challenge.digest().unwrap();
-    let nonce: [u8; 32] = <[u8; 32]>::try_from(vector.nonce.as_slice()).unwrap();
-    let blind = <CS::Group as Group>::deserialize_scalar(&vector.blind).unwrap();
-
-    // Client: Prepare a TokenRequest after having received a challenge
-    let (token_request, token_state) =
-        TokenRequest::issue_token_request_with_params(public_key, &token_challenge, nonce, blind)
-            .unwrap();
-
-    // KAT: Check token challenge type
-    assert_eq!(token_challenge.token_type(), CS::token_type());
-
-    // KAT: Check token request
-    assert_eq!(
-        token_request.tls_serialize_detached().unwrap(),
-        vector.token_request
-    );
+    let (token_request, token_state) = evaluate_token_request(&server, &key_store, &vector).await;
 
     // Server: Issue a TokenResponse
     let token_response = server
@@ -123,7 +99,8 @@ pub(crate) async fn evaluate_vector<CS: PrivateCipherSuite>(vector: PrivateToken
     let token = token_response.issue_token(&token_state).unwrap();
 
     // Server: Compare the challenge digest
-    assert_eq!(token.challenge_digest(), &challenge_digest);
+    let token_challenge = TokenChallenge::deserialize(vector.token_challenge.as_slice()).unwrap();
+    assert_eq!(token.challenge_digest(), &token_challenge.digest().unwrap());
 
     // Server: Redeem the token
     assert!(
@@ -135,6 +112,43 @@ pub(crate) async fn evaluate_vector<CS: PrivateCipherSuite>(vector: PrivateToken
 
     // KAT: Check token
     assert_eq!(token.tls_serialize_detached().unwrap(), vector.token);
+}
+
+/// Sets the vector key on the server and derives the token request from the vector parameters.
+///
+/// Checks the public key, the token challenge type and the token request against the vector.
+/// The `token_response` and `token` fields stay unread.
+pub(crate) async fn evaluate_token_request<CS: PrivateCipherSuite>(
+    server: &Server<CS>,
+    key_store: &MemoryKeyStoreVoprf<CS>,
+    vector: &PrivateTokenTestVector,
+) -> (TokenRequest<CS>, TokenState<CS>) {
+    // Server: Create a new keypair
+    let public_key = server.set_key(key_store, &vector.sk_s).await.unwrap();
+
+    // KAT: Check public key
+    assert_eq!(serialize_public_key::<CS>(public_key), vector.pk_s);
+
+    // Convert parameters
+    let token_challenge = TokenChallenge::deserialize(vector.token_challenge.as_slice()).unwrap();
+    let nonce: [u8; 32] = <[u8; 32]>::try_from(vector.nonce.as_slice()).unwrap();
+    let blind = <CS::Group as Group>::deserialize_scalar(&vector.blind).unwrap();
+
+    // Client: Prepare a TokenRequest after having received a challenge
+    let (token_request, token_state) =
+        TokenRequest::issue_token_request_with_params(public_key, &token_challenge, nonce, blind)
+            .unwrap();
+
+    // KAT: Check token challenge type
+    assert_eq!(token_challenge.token_type(), CS::token_type());
+
+    // KAT: Check token request
+    assert_eq!(
+        token_request.tls_serialize_detached().unwrap(),
+        vector.token_request
+    );
+
+    (token_request, token_state)
 }
 
 #[tokio::test]

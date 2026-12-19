@@ -46,12 +46,16 @@ impl Server {
     ///
     /// When some but not all tokens in a generic batch fail, the server
     /// produces `None` entries for the failed tokens and returns the rest.
-    /// Callers should inspect [`GenericBatchTokenResponse::issued_count`]
-    /// to distinguish full success (HTTP 200) from partial success
-    /// (HTTP 206).
+    /// Callers can inspect [`GenericBatchTokenResponse::issued_count`] to
+    /// detect partial issuance. The draft uses a successful response
+    /// (e.g. HTTP 200) for both full and partial issuance.
     ///
     /// # Errors
-    /// Returns an error only for batch-level failures (e.g. `BatchTooLarge`).
+    /// Returns an error only for batch-level failures.
+    ///
+    /// - [`IssueTokenResponseError::EmptyBatch`] if the batch contains no token requests.
+    /// - [`IssueTokenResponseError::BatchTooLarge`] if the batch exceeds the size limit.
+    /// - The error of the first token request if the server issues no token.
     pub async fn issue_token_responses<
         P384KS: PrivateKeyStore<CS = NistP384>,
         R255KS: PrivateKeyStore<CS = Ristretto255>,
@@ -64,6 +68,9 @@ impl Server {
         token_request: GenericBatchTokenRequest,
     ) -> Result<GenericBatchTokenResponse, IssueTokenResponseError> {
         let batch_size = token_request.token_requests.len();
+        if batch_size == 0 {
+            return Err(IssueTokenResponseError::EmptyBatch);
+        }
         if batch_size > self.max_batch_size {
             return Err(IssueTokenResponseError::BatchTooLarge {
                 max: self.max_batch_size,
@@ -71,32 +78,58 @@ impl Server {
             });
         }
         let mut token_responses = Vec::with_capacity(batch_size);
+        let mut first_error = None;
         for (index, request) in token_request.token_requests.into_iter().enumerate() {
-            let result = match request {
-                super::GenericTokenRequest::PrivateP384(token_request) => PrivateServer::new()
-                    .issue_token_response(private_p384_key_store, *token_request)
-                    .await
-                    .map(|r| super::GenericTokenResponse::PrivateP384(Box::new(r))),
-                super::GenericTokenRequest::Public(token_request) => IssuerServer::new()
-                    .issue_token_response(issuer_key_store, *token_request)
-                    .await
-                    .map(|r| super::GenericTokenResponse::Public(Box::new(r))),
-                super::GenericTokenRequest::PrivateRistretto255(token_request) => {
-                    PrivateServer::new()
-                        .issue_token_response(private_ristretto255_key_store, *token_request)
-                        .await
-                        .map(|r| super::GenericTokenResponse::PrivateRistretto255(Box::new(r)))
-                }
-            };
+            let result = issue_token_response(
+                private_p384_key_store,
+                private_ristretto255_key_store,
+                issuer_key_store,
+                request,
+            )
+            .await;
             let token_response = match result {
                 Ok(response) => Some(response),
                 Err(error) => {
                     warn!(index, error:% = error; "Failed to issue token in batch");
+                    first_error.get_or_insert(error);
                     None
                 }
             };
             token_responses.push(super::OptionalTokenResponse { token_response });
         }
-        Ok(GenericBatchTokenResponse { token_responses })
+        let batch_token_response = GenericBatchTokenResponse { token_responses };
+        // The draft says the Issuer rejects a request for which it issues no token.
+        if batch_token_response.issued_count() == 0
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+        Ok(batch_token_response)
+    }
+}
+
+async fn issue_token_response<
+    P384KS: PrivateKeyStore<CS = NistP384>,
+    R255KS: PrivateKeyStore<CS = Ristretto255>,
+    IKS: IssuerKeyStore,
+>(
+    private_p384_key_store: &P384KS,
+    private_ristretto255_key_store: &R255KS,
+    issuer_key_store: &IKS,
+    token_request: super::GenericTokenRequest,
+) -> Result<super::GenericTokenResponse, IssueTokenResponseError> {
+    match token_request {
+        super::GenericTokenRequest::PrivateP384(token_request) => PrivateServer::new()
+            .issue_token_response(private_p384_key_store, *token_request)
+            .await
+            .map(|r| super::GenericTokenResponse::PrivateP384(Box::new(r))),
+        super::GenericTokenRequest::Public(token_request) => IssuerServer::new()
+            .issue_token_response(issuer_key_store, *token_request)
+            .await
+            .map(|r| super::GenericTokenResponse::Public(Box::new(r))),
+        super::GenericTokenRequest::PrivateRistretto255(token_request) => PrivateServer::new()
+            .issue_token_response(private_ristretto255_key_store, *token_request)
+            .await
+            .map(|r| super::GenericTokenResponse::PrivateRistretto255(Box::new(r))),
     }
 }

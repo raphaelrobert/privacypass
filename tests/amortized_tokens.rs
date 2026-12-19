@@ -117,6 +117,33 @@ async fn amortized_tokens_batch_too_large_type<CS: PrivateCipherSuite>() {
 }
 
 #[tokio::test]
+async fn amortized_tokens_empty_batch() {
+    amortized_tokens_empty_batch_type::<NistP384>().await;
+    amortized_tokens_empty_batch_type::<Ristretto255>().await;
+}
+
+async fn amortized_tokens_empty_batch_type<CS: PrivateCipherSuite>() {
+    let key_store = MemoryKeyStoreVoprf::<CS>::default();
+    let server = Server::new();
+
+    let public_key = server.create_keypair(&key_store).await.unwrap();
+
+    let challenge = TokenChallenge::new(
+        CS::token_type(),
+        "example.com",
+        None,
+        &["example.com".to_string()],
+    );
+
+    let (token_request, _token_state) =
+        AmortizedBatchTokenRequest::new(public_key, &challenge, 0).unwrap();
+
+    let result = server.issue_token_response(&key_store, token_request).await;
+
+    assert_eq!(result.err(), Some(IssueTokenResponseError::EmptyBatch));
+}
+
+#[tokio::test]
 async fn amortized_tokens_deterministic_params() {
     amortized_tokens_deterministic_params_type::<NistP384>().await;
     amortized_tokens_deterministic_params_type::<Ristretto255>().await;
