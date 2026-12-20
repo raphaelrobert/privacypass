@@ -54,7 +54,7 @@ impl<CS: PrivateCipherSuite> Server<CS> {
     }
 
     /// Creates a new server with a custom maximum batch size. The default is
-    /// [`DEFAULT_MAX_BATCH_SIZE`](crate::DEFAULT_MAX_BATCH_SIZE).
+    /// [`DEFAULT_MAX_BATCH_SIZE`].
     #[must_use]
     pub const fn with_max_batch_size(max_batch_size: usize) -> Self {
         Self {

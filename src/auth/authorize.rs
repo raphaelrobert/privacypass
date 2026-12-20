@@ -72,10 +72,7 @@ impl<Nk: ArraySize> Deserialize for Token<Nk> {
         let challenge_digest = ChallengeDigest::tls_deserialize(bytes)?;
         let token_key_id = TokenKeyId::tls_deserialize(bytes)?;
         let mut authenticator = Array::<u8, Nk>::default();
-        let len = bytes.read(authenticator.as_mut_slice())?;
-        if len != Nk::to_usize() {
-            return Err(Error::InvalidVectorLength);
-        }
+        bytes.read_exact(authenticator.as_mut_slice())?;
         Ok(Self {
             token_type,
             nonce,
@@ -397,6 +394,40 @@ mod tests {
     };
     use crate::common::extensions::{Extension, ExtensionType, Extensions};
     use hybrid_array::{Array, typenum::U32};
+    use std::io::Read;
+    use tls_codec::{Deserialize, Serialize};
+
+    fn sample_token() -> Token<U32> {
+        Token::<U32>::new(
+            TokenType::PrivateP384,
+            [1u8; 32],
+            [2u8; 32],
+            [3u8; 32],
+            Array::from([4u8; 32]),
+        )
+    }
+
+    #[test]
+    fn token_deserializes_from_reader_with_partial_reads() {
+        let token = sample_token();
+        let bytes = token.tls_serialize_detached().unwrap();
+
+        // The chained reader returns the authenticator in two reads.
+        let (head, tail) = bytes.split_at(bytes.len() - 1);
+        let decoded = Token::<U32>::tls_deserialize(&mut head.chain(tail)).unwrap();
+
+        assert_eq!(decoded.authenticator(), token.authenticator());
+    }
+
+    #[test]
+    fn truncated_token_is_rejected() {
+        let bytes = sample_token().tls_serialize_detached().unwrap();
+
+        assert_eq!(
+            Token::<U32>::tls_deserialize_exact(&bytes[..bytes.len() - 1]).unwrap_err(),
+            tls_codec::Error::EndOfStream
+        );
+    }
 
     #[test]
     fn builder_parser_test() {

@@ -1,17 +1,18 @@
-use std::{fs::File, io::Write};
+use std::{fmt::Debug, fs::File, io::Write};
 
 use serde::{Deserialize, Serialize};
 
 use blind_rsa_signatures::{DefaultRng, Deterministic, KeyPair, PSS, PublicKey, SecretKey, Sha384};
 
 use blind_rsa_signatures::reexports::rand::Rng;
-use tls_codec::Serialize as TlsSerializeTrait;
+use tls_codec::{Deserialize as TlsDeserializeTrait, Serialize as TlsSerializeTrait};
 
 use privacypass::{
     Nonce,
     auth::authenticate::TokenChallenge,
     public_tokens::{
-        TokenRequest, det_rng::DeterministicRng, public_key_to_truncated_token_key_id, server::*,
+        BlindRsa2048, BlindRsa4096, PublicCipherSuite, PublicToken, TokenRequest,
+        det_rng::DeterministicRng, public_key_to_truncated_token_key_id, server::*,
     },
     test_utils::{
         nonce_store::MemoryNonceStore,
@@ -21,9 +22,9 @@ use privacypass::{
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PublicTokenTestVector {
-    #[serde(with = "hex", alias = "skS")]
+    #[serde(with = "hex", alias = "skS", alias = "skI")]
     pub(crate) sk_s: Vec<u8>,
-    #[serde(with = "hex", alias = "pkS")]
+    #[serde(with = "hex", alias = "pkS", alias = "pkI")]
     pub(crate) pk_s: Vec<u8>,
     #[serde(with = "hex")]
     pub(crate) token_challenge: Vec<u8>,
@@ -47,30 +48,40 @@ async fn read_kat_public_token() {
 
     let list: Vec<PublicTokenTestVector> =
         serde_json::from_str(include_str!("kat_vectors/public_rs.json").trim()).unwrap();
-    evaluate_kat(list).await;
+    evaluate_kat::<BlindRsa2048>(list).await;
 
     // === Check KAT vectors from Go ===
 
     let list: Vec<PublicTokenTestVector> =
         serde_json::from_str(include_str!("kat_vectors/public_go.json").trim()).unwrap();
-    evaluate_kat(list).await;
+    evaluate_kat::<BlindRsa2048>(list).await;
 }
 
-async fn evaluate_kat(list: Vec<PublicTokenTestVector>) {
+#[tokio::test]
+async fn read_kat_public_rsa4096_token() {
+    // === Check KAT vectors from draft-meunier-privacypass-blindrsa-4096-00 Appendix A ===
+
+    let list: Vec<PublicTokenTestVector> =
+        serde_json::from_str(include_str!("kat_vectors/public_rsa4096_draft.json").trim()).unwrap();
+    assert_eq!(list.len(), 2);
+    evaluate_kat::<BlindRsa4096>(list).await;
+}
+
+async fn evaluate_kat<V: PublicCipherSuite>(list: Vec<PublicTokenTestVector>) {
     for vector in list {
-        evaluate_vector(vector).await;
+        evaluate_vector::<V>(vector).await;
     }
 }
 
-pub(crate) async fn evaluate_vector(vector: PublicTokenTestVector) {
+pub(crate) async fn evaluate_vector<V: PublicCipherSuite>(vector: PublicTokenTestVector) {
     // Server: Instantiate in-memory keystore and nonce store.
     let issuer_key_store = IssuerMemoryKeyStore::default();
     let origin_key_store = OriginMemoryKeyStore::default();
     let nonce_store = MemoryNonceStore::default();
 
     // Server: Create servers for issuer and origin
-    let issuer_server = IssuerServer::new();
-    let origin_server = OriginServer::new();
+    let issuer_server = IssuerServer::<V>::new();
+    let origin_server = OriginServer::<V>::new();
 
     // Keys
     let sec_key =
@@ -117,16 +128,13 @@ pub(crate) async fn evaluate_vector(vector: PublicTokenTestVector) {
     let challenge_digest: [u8; 32] = token_challenge.digest().unwrap();
 
     // KAT: Check token challenge type
-    assert_eq!(token_challenge.token_type(), privacypass::TokenType::Public);
+    assert_eq!(token_challenge.token_type(), V::TOKEN_TYPE);
 
     let (token_request, token_state) =
-        TokenRequest::new(det_rng, pub_key, &token_challenge).unwrap();
+        TokenRequest::<V>::new(det_rng, pub_key, &token_challenge).unwrap();
 
     // KAT: Check token request
-    assert_eq!(
-        token_request.tls_serialize_detached().unwrap(),
-        vector.token_request
-    );
+    assert_round_trip(&token_request, &vector.token_request);
 
     // Issuer server: Issue a TokenResponse
     let token_response = issuer_server
@@ -135,10 +143,7 @@ pub(crate) async fn evaluate_vector(vector: PublicTokenTestVector) {
         .unwrap();
 
     // KAT: Check token response
-    assert_eq!(
-        token_response.tls_serialize_detached().unwrap(),
-        vector.token_response
-    );
+    assert_round_trip(&token_response, &vector.token_response);
 
     // Client: Turn the TokenResponse into a Token
     let token = token_response.issue_token(&token_state).unwrap();
@@ -156,6 +161,20 @@ pub(crate) async fn evaluate_vector(vector: PublicTokenTestVector) {
 
     // KAT: Check token
     assert_eq!(token.tls_serialize_detached().unwrap(), vector.token);
+    let decoded_token = PublicToken::<V>::tls_deserialize_exact(&vector.token).unwrap();
+    assert_eq!(
+        decoded_token.tls_serialize_detached().unwrap(),
+        vector.token
+    );
+}
+
+/// Checks that `value` encodes to `bytes` and that `bytes` decode to `value`.
+fn assert_round_trip<T: TlsSerializeTrait + TlsDeserializeTrait + PartialEq + Debug>(
+    value: &T,
+    bytes: &[u8],
+) {
+    assert_eq!(value.tls_serialize_detached().unwrap(), bytes);
+    assert_eq!(&T::tls_deserialize_exact(bytes).unwrap(), value);
 }
 
 #[tokio::test]
@@ -171,7 +190,7 @@ async fn write_kat_public_token() {
 
     let data = serde_json::to_string_pretty(&elements).unwrap();
 
-    evaluate_kat(elements).await;
+    evaluate_kat::<BlindRsa2048>(elements).await;
 
     let mut file = File::create("tests/kat_vectors/public_rs-new.json").unwrap();
     file.write_all(data.as_bytes()).unwrap();
@@ -184,8 +203,8 @@ pub(crate) async fn generate_kat_public_token() -> PublicTokenTestVector {
     let nonce_store = MemoryNonceStore::default();
 
     // Server: Create servers for issuer and origin
-    let issuer_server = IssuerServer::new();
-    let origin_server = OriginServer::new();
+    let issuer_server = IssuerServer::<BlindRsa2048>::new();
+    let origin_server = OriginServer::<BlindRsa2048>::new();
 
     // Keys
     let keypair = KeyPair::<Sha384, PSS, Deterministic>::generate(&mut DefaultRng, 2048).unwrap();
@@ -232,7 +251,7 @@ pub(crate) async fn generate_kat_public_token() -> PublicTokenTestVector {
     };
 
     let kat_token_challenge = TokenChallenge::new(
-        privacypass::TokenType::Public,
+        privacypass::TokenType::PublicRsa2048,
         "Issuer Name",
         redemption_context,
         &["a".to_string(), "b".to_string(), "c".to_string()],

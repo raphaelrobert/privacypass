@@ -14,10 +14,11 @@ use super::private::PrivateCipherSuite;
 ///
 /// RFC 9578 mandates a single-byte `truncated_token_key_id` (256 possible
 /// values). By the birthday bound, collision probability exceeds 50% at
-/// ~20 active keys. Key creation retries up to
-/// [`COLLISION_AVOIDANCE_ATTEMPTS`](crate::COLLISION_AVOIDANCE_ATTEMPTS)
-/// times, but the space is inherently small. Use [`remove`](Self::remove)
-/// to reclaim slots when rotating keys.
+/// ~20 active keys. Key creation retries a fixed number of times and then
+/// fails with [`CollisionExhausted`]. Use [`remove`](Self::remove) to
+/// reclaim slots when rotating keys.
+///
+/// [`CollisionExhausted`]: crate::common::errors::CreateKeypairError::CollisionExhausted
 ///
 /// # Zeroization
 ///

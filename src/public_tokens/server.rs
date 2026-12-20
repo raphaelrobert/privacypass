@@ -1,6 +1,7 @@
 //! Server-side implementation of Publicly Verifiable Token protocol.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::{PoisonError, RwLock};
 
 use async_trait::async_trait;
@@ -30,7 +31,10 @@ use crate::{
 };
 use crate::{TokenKeyId, TokenType};
 
-use super::{NK, TokenRequest, TokenResponse, public_key_to_token_key_id, truncate_token_key_id};
+use super::{
+    BlindRsa2048, PublicCipherSuite, PublicToken, TokenRequest, TokenResponse, key_modulus_bits,
+    modulus_bits, public_key_to_token_key_id, to_nk_array, truncate_token_key_id,
+};
 
 /// Key store for RSA issuer keys (public tokens).
 ///
@@ -40,10 +44,11 @@ use super::{NK, TokenRequest, TokenResponse, public_key_to_token_key_id, truncat
 ///
 /// RFC 9578 mandates a single-byte `truncated_token_key_id` (256 possible
 /// values). By the birthday bound, collision probability exceeds 50% at
-/// ~20 active keys. Key creation retries up to
-/// [`COLLISION_AVOIDANCE_ATTEMPTS`](crate::COLLISION_AVOIDANCE_ATTEMPTS)
-/// times, but the space is inherently small. Use [`remove`](Self::remove)
-/// to reclaim slots when rotating keys.
+/// ~20 active keys. Key creation retries a fixed number of times and then
+/// fails with [`CollisionExhausted`]. Use [`remove`](Self::remove) to
+/// reclaim slots when rotating keys.
+///
+/// [`CollisionExhausted`]: crate::common::errors::CreateKeypairError::CollisionExhausted
 ///
 /// # Zeroization
 ///
@@ -125,24 +130,33 @@ fn keypair_to_pbrsa(keypair: &KeyPair) -> Result<PbrsaKeyPair, blind_rsa_signatu
     Ok(PbrsaKeyPair { sk, pk })
 }
 
-const KEYSIZE_IN_BITS: usize = 2048;
-const KEYSIZE_IN_BYTES: usize = KEYSIZE_IN_BITS / 8;
-
 /// Server-side implementation of Publicly Verifiable Token protocol for
 /// issuers.
-#[derive(Default, Debug)]
-pub struct IssuerServer {
+///
+/// The key store of an issuer server holds keys of one modulus size only.
+/// We expect a separate key store per cipher suite. The 2048-bit suite uses
+/// its store for both token types 0x0002 and 0xDA7A.
+#[derive(Debug)]
+pub struct IssuerServer<V: PublicCipherSuite> {
     /// Caches the validated PBRSA conversion so we don't re-validate on every token response.
     /// Keyed by the full key id so the map stays stable across rotation
     pbrsa_cache: RwLock<HashMap<TokenKeyId, PbrsaKeyPair>>,
+    _marker: PhantomData<V>,
 }
 
-impl IssuerServer {
+impl<V: PublicCipherSuite> Default for IssuerServer<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V: PublicCipherSuite> IssuerServer<V> {
     /// Creates a new server.
     #[must_use]
     pub fn new() -> Self {
         Self {
             pbrsa_cache: RwLock::new(HashMap::new()),
+            _marker: PhantomData,
         }
     }
 
@@ -183,7 +197,7 @@ impl IssuerServer {
         key_store: &IKS,
     ) -> Result<PublicKey, CreateKeypairError> {
         for _ in 0..COLLISION_AVOIDANCE_ATTEMPTS {
-            let key_pair = KeyPair::generate(rng, KEYSIZE_IN_BITS)
+            let key_pair = KeyPair::generate(rng, modulus_bits::<V>())
                 .inspect_err(|e| debug!(error:% = e; "Failed to generate RSA keypair"))
                 .map_err(|source| CreateKeypairError::KeyGenerationFailed { source })?;
             let truncated_token_key_id = truncate_token_key_id(
@@ -204,47 +218,6 @@ impl IssuerServer {
         Err(CreateKeypairError::CollisionExhausted)
     }
 
-    /// Creates a new partially-blinded keypair and inserts it into the key store.
-    ///
-    /// # Errors
-    /// Returns an error if creating the keypair or converting it to plain RSA fails.
-    pub async fn create_keypair_pbrsa<IKS: IssuerKeyStore, R: CryptoRng>(
-        &self,
-        rng: &mut R,
-        key_store: &IKS,
-    ) -> Result<PublicKey, CreateKeypairError> {
-        for _ in 0..COLLISION_AVOIDANCE_ATTEMPTS {
-            let pbrsa_key_pair = PbrsaKeyPair::generate(rng, KEYSIZE_IN_BITS)
-                .inspect_err(|e| debug!(error:% = e; "Failed to generate RSA keypair"))
-                .map_err(|source| CreateKeypairError::KeyGenerationFailed { source })?;
-
-            let key_pair = pbrsa_to_keypair(&pbrsa_key_pair)
-                .inspect_err(|e| debug!(error:% = e; "Key Conversion Failed"))
-                .map_err(|source| CreateKeypairError::KeyGenerationFailed { source })?;
-
-            let token_key_id = public_key_to_token_key_id(&key_pair.pk)
-                .map_err(|source| CreateKeypairError::KeySerializationFailed { source })?;
-
-            let truncated_token_key_id = truncate_token_key_id(&token_key_id);
-
-            if key_store.get(&truncated_token_key_id).await.is_some() {
-                continue;
-            }
-
-            let public_key = key_pair.pk.clone();
-
-            if key_store.insert(truncated_token_key_id, key_pair).await {
-                self.pbrsa_cache
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(token_key_id, pbrsa_key_pair);
-
-                return Ok(public_key);
-            }
-        }
-        Err(CreateKeypairError::CollisionExhausted)
-    }
-
     /// Issues a new token response.
     ///
     /// Note that this method does not validate the extensions provided in the token request. If
@@ -259,18 +232,24 @@ impl IssuerServer {
     pub async fn issue_token_response<IKS: IssuerKeyStore>(
         &self,
         key_store: &IKS,
-        token_request: TokenRequest,
-    ) -> Result<TokenResponse, IssueTokenResponseError> {
-        if token_request.extensions.is_some() {
-            if token_request.token_type != TokenType::PublicMetadata {
+        token_request: TokenRequest<V>,
+    ) -> Result<TokenResponse<V>, IssueTokenResponseError> {
+        // The decoder reads extensions only for the metadata token type of
+        // the suite. We check the same pairing here because the extensions
+        // select the signing path below.
+        let expected = match (&token_request.extensions, V::METADATA_TOKEN_TYPE) {
+            (Some(_), Some(metadata_token_type)) => metadata_token_type,
+            (None, Some(_) | None) => V::TOKEN_TYPE,
+            (Some(_), None) => {
                 return Err(IssueTokenResponseError::InvalidTokenType {
-                    expected: TokenType::PublicMetadata,
+                    expected: V::TOKEN_TYPE,
                     found: token_request.token_type,
                 });
             }
-        } else if token_request.token_type != TokenType::Public {
+        };
+        if token_request.token_type != expected {
             return Err(IssueTokenResponseError::InvalidTokenType {
-                expected: TokenType::Public,
+                expected,
                 found: token_request.token_type,
             });
         }
@@ -279,6 +258,15 @@ impl IssuerServer {
             .get(&token_request.truncated_token_key_id)
             .await
             .ok_or(IssueTokenResponseError::KeyIdNotFound)?;
+
+        let expected_bits = modulus_bits::<V>();
+        let key_bits = key_modulus_bits(&key_pair.pk);
+        if key_bits != expected_bits {
+            return Err(IssueTokenResponseError::KeySizeMismatch {
+                expected: expected_bits,
+                found: key_bits,
+            });
+        }
 
         // blind_sig = rsabssa_blind_sign(skI, TokenRequest.blinded_msg)
 
@@ -315,9 +303,8 @@ impl IssuerServer {
                 .map_err(|source| IssueTokenResponseError::BlindSignatureFailed { source })?,
         };
 
-        debug_assert!(blind_signature.len() == NK);
-        let mut blind_sig = [0u8; NK];
-        blind_sig.copy_from_slice(blind_signature.as_slice());
+        let blind_sig = to_nk_array::<V>(&blind_signature)
+            .map_err(|source| IssueTokenResponseError::BlindSignatureFailed { source })?;
 
         Ok(TokenResponse { blind_sig })
     }
@@ -341,6 +328,49 @@ impl IssuerServer {
     }
 }
 
+impl IssuerServer<BlindRsa2048> {
+    /// Creates a new partially-blinded keypair and inserts it into the key store.
+    ///
+    /// # Errors
+    /// Returns an error if creating the keypair or converting it to plain RSA fails.
+    pub async fn create_keypair_pbrsa<IKS: IssuerKeyStore, R: CryptoRng>(
+        &self,
+        rng: &mut R,
+        key_store: &IKS,
+    ) -> Result<PublicKey, CreateKeypairError> {
+        for _ in 0..COLLISION_AVOIDANCE_ATTEMPTS {
+            let pbrsa_key_pair = PbrsaKeyPair::generate(rng, modulus_bits::<BlindRsa2048>())
+                .inspect_err(|e| debug!(error:% = e; "Failed to generate RSA keypair"))
+                .map_err(|source| CreateKeypairError::KeyGenerationFailed { source })?;
+
+            let key_pair = pbrsa_to_keypair(&pbrsa_key_pair)
+                .inspect_err(|e| debug!(error:% = e; "Key Conversion Failed"))
+                .map_err(|source| CreateKeypairError::KeyGenerationFailed { source })?;
+
+            let token_key_id = public_key_to_token_key_id(&key_pair.pk)
+                .map_err(|source| CreateKeypairError::KeySerializationFailed { source })?;
+
+            let truncated_token_key_id = truncate_token_key_id(&token_key_id);
+
+            if key_store.get(&truncated_token_key_id).await.is_some() {
+                continue;
+            }
+
+            let public_key = key_pair.pk.clone();
+
+            if key_store.insert(truncated_token_key_id, key_pair).await {
+                self.pbrsa_cache
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(token_key_id, pbrsa_key_pair);
+
+                return Ok(public_key);
+            }
+        }
+        Err(CreateKeypairError::CollisionExhausted)
+    }
+}
+
 /// Verifies a token without performing nonce validation
 ///
 /// Useful for debug CLIs and configurations where nonce validation is separate from validating the
@@ -348,144 +378,100 @@ impl IssuerServer {
 ///
 /// # Errors
 /// Returns an error if the token is invalid.
-pub fn verify_token<Nk: ArraySize>(
+pub fn verify_token<V: PublicCipherSuite>(
     public_key: &PublicKey,
-    token: &Token<Nk>,
-    extensions: Option<&Extensions>,
+    token: &PublicToken<V>,
 ) -> Result<(), RedeemTokenError> {
-    let expected_token_type = if extensions.is_some() {
-        TokenType::PublicMetadata
-    } else {
-        TokenType::Public
-    };
-    validate_token_structure(token, expected_token_type)?;
+    validate_token_type(token.token_type(), V::TOKEN_TYPE)?;
 
-    let token_input = TokenInput::new(
+    let signature = Signature(token.authenticator().to_vec());
+    public_key
+        .verify(&signature, None, token_input(token).serialize())
+        .map_err(|e| {
+            warn!(error:% = e; "Verify failed");
+            RedeemTokenError::InvalidSignature {
+                token_type: token.token_type(),
+            }
+        })
+}
+
+/// Verifies a token with public metadata without performing nonce validation
+///
+/// Useful for debug CLIs and configurations where nonce validation is separate from validating the
+/// tokens themselves.
+///
+/// # Errors
+/// Returns an error if the token is invalid.
+pub fn verify_token_with_extensions(
+    public_key: &PublicKey,
+    token: &PublicToken<BlindRsa2048>,
+    extensions: &Extensions,
+) -> Result<(), RedeemTokenError> {
+    validate_token_type(token.token_type(), TokenType::PublicMetadata)?;
+
+    let metadata = extensions
+        .tls_serialize_detached()
+        .inspect_err(|e| warn!(error:% = e; "Extension serialization failed"))
+        .map_err(|source| RedeemTokenError::ExtensionSerializationError { source })?;
+
+    let signature = Signature(token.authenticator().to_vec());
+    let invalid_signature = || RedeemTokenError::InvalidSignature {
+        token_type: token.token_type(),
+    };
+    let derived = PbrsaPublicKey::new(public_key.as_ref().clone())
+        .derive_public_key_for_metadata(&metadata)
+        .map_err(|e| {
+            warn!(error:% = e; "Key derivation failed");
+            invalid_signature()
+        })?;
+    derived
+        .verify(
+            &signature,
+            None,
+            token_input(token).serialize(),
+            Some(&metadata),
+        )
+        .map_err(|e| {
+            warn!(error:% = e; "Verify failed");
+            invalid_signature()
+        })
+}
+
+fn token_input<Nk: ArraySize>(token: &Token<Nk>) -> TokenInput {
+    TokenInput::new(
         token.token_type(),
         token.nonce(),
         *token.challenge_digest(),
         *token.token_key_id(),
-    );
-
-    let signature = Signature(token.authenticator().to_vec());
-    let token_input_bytes = token_input.serialize();
-
-    let verified = match extensions {
-        Some(extensions) => {
-            let metadata = extensions
-                .tls_serialize_detached()
-                .inspect_err(|e| warn!(error:% = e; "Extension serialization failed"))
-                .map_err(|source| RedeemTokenError::ExtensionSerializationError { source })?;
-
-            let pbrsa_pk = PbrsaPublicKey::new(public_key.as_ref().clone());
-            match pbrsa_pk.derive_public_key_for_metadata(&metadata) {
-                Ok(derived) => derived
-                    .verify(&signature, None, &token_input_bytes, Some(&metadata))
-                    .inspect_err(|e| warn!(error:% = e; "Verify failed"))
-                    .is_ok(),
-                Err(e) => {
-                    warn!(error:% = e; "Key derivation failed");
-                    false
-                }
-            }
-        }
-        None => public_key
-            .verify(&signature, None, &token_input_bytes)
-            .inspect_err(|e| warn!(error:% = e; "Verify failed"))
-            .is_ok(),
-    };
-    if !verified {
-        return Err(RedeemTokenError::InvalidSignature {
-            token_type: token.token_type(),
-        });
-    }
-    Ok(())
+    )
 }
 
-fn validate_token_structure<Nk: ArraySize>(
-    token: &Token<Nk>,
-    expected_token_type: TokenType,
-) -> Result<(), RedeemTokenError> {
-    if token.token_type() != expected_token_type {
-        return Err(RedeemTokenError::TokenTypeMismatch {
-            expected: expected_token_type,
-            found: token.token_type(),
-        });
+fn validate_token_type(found: TokenType, expected: TokenType) -> Result<(), RedeemTokenError> {
+    if found != expected {
+        return Err(RedeemTokenError::TokenTypeMismatch { expected, found });
     }
-
-    let authenticator_len = token.authenticator().len();
-    if authenticator_len != KEYSIZE_IN_BYTES {
-        return Err(RedeemTokenError::InvalidAuthenticatorLength {
-            expected: KEYSIZE_IN_BYTES,
-            found: authenticator_len,
-        });
-    }
-
     Ok(())
 }
 
 /// Server-side implementation of Publicly Verifiable Token protocol for
 /// origins.
-#[derive(Default, Debug)]
-pub struct OriginServer {}
+#[derive(Debug)]
+pub struct OriginServer<V: PublicCipherSuite> {
+    _marker: PhantomData<V>,
+}
 
-impl OriginServer {
-    /// Creates a new server.
-    pub fn new() -> Self {
-        Self {}
+impl<V: PublicCipherSuite> Default for OriginServer<V> {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    /// Redeems a token using the given extensions.
-    ///
-    /// # Errors
-    /// Returns an error if the token is invalid or deriving the key for the metadata fails.
-    pub async fn redeem_token_with_extensions<
-        OKS: OriginKeyStore,
-        NS: NonceStore,
-        Nk: ArraySize,
-    >(
-        &self,
-        key_store: &OKS,
-        nonce_store: &NS,
-        token: Token<Nk>,
-        extensions: &Extensions,
-    ) -> Result<(), RedeemTokenError> {
-        validate_token_structure(&token, TokenType::PublicMetadata)?;
-        let nonce = token.nonce();
-
-        if !nonce_store.reserve(&nonce).await {
-            return Err(RedeemTokenError::DoubleSpending);
-        }
-
-        let crypto_result = async {
-            let truncated_token_key_id = truncate_token_key_id(token.token_key_id());
-            let public_keys = key_store.get(&truncated_token_key_id).await;
-            if public_keys.is_empty() {
-                return Err(RedeemTokenError::KeyIdNotFound);
-            }
-
-            let verified = public_keys
-                .iter()
-                .any(|public_key| verify_token(public_key, &token, Some(extensions)).is_ok());
-
-            if !verified {
-                return Err(RedeemTokenError::InvalidSignature {
-                    token_type: token.token_type(),
-                });
-            }
-            Ok(())
-        }
-        .await;
-
-        match crypto_result {
-            Ok(()) => {
-                nonce_store.commit(&nonce).await;
-                Ok(())
-            }
-            Err(e) => {
-                nonce_store.release(&nonce).await;
-                Err(e)
-            }
+impl<V: PublicCipherSuite> OriginServer<V> {
+    /// Creates a new server.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            _marker: PhantomData,
         }
     }
 
@@ -493,48 +479,122 @@ impl OriginServer {
     ///
     /// # Errors
     /// Returns an error if the token is invalid.
-    pub async fn redeem_token<OKS: OriginKeyStore, NS: NonceStore, Nk: ArraySize>(
+    pub async fn redeem_token<OKS: OriginKeyStore, NS: NonceStore>(
         &self,
         key_store: &OKS,
         nonce_store: &NS,
-        token: Token<Nk>,
+        token: PublicToken<V>,
     ) -> Result<(), RedeemTokenError> {
-        validate_token_structure(&token, TokenType::Public)?;
-        let nonce = token.nonce();
+        redeem(
+            key_store,
+            nonce_store,
+            &token,
+            V::TOKEN_TYPE,
+            |public_key| verify_token::<V>(public_key, &token).is_ok(),
+        )
+        .await
+    }
+}
 
-        if !nonce_store.reserve(&nonce).await {
-            return Err(RedeemTokenError::DoubleSpending);
+impl OriginServer<BlindRsa2048> {
+    /// Redeems a token using the given extensions.
+    ///
+    /// # Errors
+    /// Returns an error if the token is invalid or deriving the key for the metadata fails.
+    pub async fn redeem_token_with_extensions<OKS: OriginKeyStore, NS: NonceStore>(
+        &self,
+        key_store: &OKS,
+        nonce_store: &NS,
+        token: PublicToken<BlindRsa2048>,
+        extensions: &Extensions,
+    ) -> Result<(), RedeemTokenError> {
+        redeem(
+            key_store,
+            nonce_store,
+            &token,
+            TokenType::PublicMetadata,
+            |public_key| verify_token_with_extensions(public_key, &token, extensions).is_ok(),
+        )
+        .await
+    }
+}
+
+/// Reserves the nonce of a token and accepts the token if `verify` accepts
+/// one of the public keys for its truncated key ID.
+///
+/// We check the token type before reserving the nonce. A malformed token
+/// then leaves the nonce store untouched.
+async fn redeem<OKS: OriginKeyStore, NS: NonceStore, Nk: ArraySize>(
+    key_store: &OKS,
+    nonce_store: &NS,
+    token: &Token<Nk>,
+    expected_token_type: TokenType,
+    verify: impl Fn(&PublicKey) -> bool,
+) -> Result<(), RedeemTokenError> {
+    validate_token_type(token.token_type(), expected_token_type)?;
+    let nonce = token.nonce();
+
+    if !nonce_store.reserve(&nonce).await {
+        return Err(RedeemTokenError::DoubleSpending);
+    }
+
+    let crypto_result = async {
+        let truncated_token_key_id = truncate_token_key_id(token.token_key_id());
+        let public_keys = key_store.get(&truncated_token_key_id).await;
+        if public_keys.is_empty() {
+            return Err(RedeemTokenError::KeyIdNotFound);
         }
 
-        let crypto_result = async {
-            let truncated_token_key_id = truncate_token_key_id(token.token_key_id());
-            let public_keys = key_store.get(&truncated_token_key_id).await;
-            if public_keys.is_empty() {
-                return Err(RedeemTokenError::KeyIdNotFound);
-            }
+        if !public_keys.iter().any(verify) {
+            return Err(RedeemTokenError::InvalidSignature {
+                token_type: token.token_type(),
+            });
+        }
+        Ok(())
+    }
+    .await;
 
-            let verified = public_keys
-                .iter()
-                .any(|public_key| verify_token(public_key, &token, None).is_ok());
-
-            if !verified {
-                return Err(RedeemTokenError::InvalidSignature {
-                    token_type: token.token_type(),
-                });
-            }
+    match crypto_result {
+        Ok(()) => {
+            nonce_store.commit(&nonce).await;
             Ok(())
         }
-        .await;
-
-        match crypto_result {
-            Ok(()) => {
-                nonce_store.commit(&nonce).await;
-                Ok(())
-            }
-            Err(e) => {
-                nonce_store.release(&nonce).await;
-                Err(e)
-            }
+        Err(e) => {
+            nonce_store.release(&nonce).await;
+            Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hybrid_array::Array;
+
+    use crate::TokenType;
+    use crate::common::errors::IssueTokenResponseError;
+    use crate::common::extensions::Extensions;
+    use crate::public_tokens::{BlindRsa4096, TokenRequest, server::IssuerServer};
+    use crate::test_utils::public_memory_store::IssuerMemoryKeyStore;
+
+    /// A request with extensions never decodes for the 4096-bit suite. We
+    /// build one by hand to check that the issuer refuses to sign it.
+    #[tokio::test]
+    async fn issuer_without_metadata_token_type_rejects_extensions() {
+        let token_request = TokenRequest::<BlindRsa4096> {
+            token_type: TokenType::PublicMetadata,
+            truncated_token_key_id: 0,
+            blinded_msg: Array::default(),
+            extensions: Some(Extensions::new(vec![]).unwrap()),
+        };
+
+        assert_eq!(
+            IssuerServer::<BlindRsa4096>::new()
+                .issue_token_response(&IssuerMemoryKeyStore::default(), token_request)
+                .await,
+            Err(IssueTokenResponseError::InvalidTokenType {
+                expected: TokenType::PublicRsa4096,
+                found: TokenType::PublicMetadata,
+            })
+        );
     }
 }

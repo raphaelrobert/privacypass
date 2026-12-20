@@ -4,16 +4,17 @@ use blind_rsa_signatures::reexports::rsa::PrivateKey;
 use blind_rsa_signatures::{Deterministic, KeyPair, PSS, PublicKey, SecretKey, Sha384};
 use hybrid_array::{
     Array,
-    typenum::{U32, U256},
+    typenum::{U256, U512},
 };
 use privacypass::common::extensions::{Extension, ExtensionType, Extensions};
 use privacypass::{
     Nonce, NonceStore, TokenType,
     auth::{authenticate::TokenChallenge, authorize::Token},
-    common::errors::{IssueTokenResponseError, RedeemTokenError},
+    common::errors::{IssueTokenRequestError, IssueTokenResponseError, RedeemTokenError},
     public_tokens::{
-        TokenRequest, public_key_to_truncated_token_key_id,
-        server::{IssuerKeyStore, IssuerServer, OriginKeyStore, OriginServer},
+        BlindRsa2048, BlindRsa4096, PublicCipherSuite, PublicToken, TokenRequest,
+        public_key_to_truncated_token_key_id,
+        server::{IssuerKeyStore, IssuerServer, OriginKeyStore, OriginServer, verify_token},
     },
     test_utils::{
         nonce_store::MemoryNonceStore,
@@ -21,6 +22,11 @@ use privacypass::{
     },
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tls_codec::{Deserialize as _, Serialize as _, Size as _};
+
+mod common;
+
+use common::{challenge, draft_rsa4096_key_pair};
 
 #[derive(Default)]
 struct CountingNonceStore {
@@ -63,8 +69,8 @@ async fn public_tokens_cycle() {
     let nonce_store = MemoryNonceStore::default();
 
     // Server: Create servers for issuer and origin
-    let issuer_server = IssuerServer::new();
-    let origin_server = OriginServer::new();
+    let issuer_server = IssuerServer::<BlindRsa2048>::new();
+    let origin_server = OriginServer::<BlindRsa2048>::new();
 
     // Issuer server: Create a new keypair
     let public_key = issuer_server
@@ -81,7 +87,7 @@ async fn public_tokens_cycle() {
 
     // Generate a challenge
     let token_challenge = TokenChallenge::new(
-        TokenType::Public,
+        TokenType::PublicRsa2048,
         "example.com",
         None,
         &["example.com".to_string()],
@@ -141,7 +147,7 @@ async fn public_tokens_cycle() {
 
 #[tokio::test]
 async fn malformed_tokens_do_not_reserve_nonces() {
-    let origin_server = OriginServer::new();
+    let origin_server = OriginServer::<BlindRsa2048>::new();
     let key_store = OriginMemoryKeyStore::default();
     let nonce_store = CountingNonceStore::default();
     let extensions = Extensions::new(vec![]).unwrap();
@@ -158,7 +164,7 @@ async fn malformed_tokens_do_not_reserve_nonces() {
             .redeem_token(&key_store, &nonce_store, wrong_type.clone())
             .await,
         Err(RedeemTokenError::TokenTypeMismatch {
-            expected: TokenType::Public,
+            expected: TokenType::PublicRsa2048,
             found: TokenType::PrivateP384,
         })
     );
@@ -172,41 +178,344 @@ async fn malformed_tokens_do_not_reserve_nonces() {
         })
     );
 
-    let short_public = Token::<U32>::new(
-        TokenType::Public,
+    let rsa4096_origin_server = OriginServer::<BlindRsa4096>::new();
+    let rsa2048_type = Token::<U512>::new(
+        TokenType::PublicRsa2048,
         [1; 32],
         [0; 32],
         [0; 32],
         Array::default(),
     );
     assert_eq!(
-        origin_server
-            .redeem_token(&key_store, &nonce_store, short_public)
+        rsa4096_origin_server
+            .redeem_token(&key_store, &nonce_store, rsa2048_type)
             .await,
-        Err(RedeemTokenError::InvalidAuthenticatorLength {
-            expected: 256,
-            found: 32,
-        })
-    );
-
-    let short_metadata = Token::<U32>::new(
-        TokenType::PublicMetadata,
-        [2; 32],
-        [0; 32],
-        [0; 32],
-        Array::default(),
-    );
-    assert_eq!(
-        origin_server
-            .redeem_token_with_extensions(&key_store, &nonce_store, short_metadata, &extensions,)
-            .await,
-        Err(RedeemTokenError::InvalidAuthenticatorLength {
-            expected: 256,
-            found: 32,
+        Err(RedeemTokenError::TokenTypeMismatch {
+            expected: TokenType::PublicRsa4096,
+            found: TokenType::PublicRsa2048,
         })
     );
 
     nonce_store.assert_untouched();
+}
+
+#[tokio::test]
+async fn public_rsa4096_tokens_cycle() {
+    let rng = &mut rng();
+
+    let issuer_key_store = IssuerMemoryKeyStore::default();
+    let origin_key_store = OriginMemoryKeyStore::default();
+    let nonce_store = MemoryNonceStore::default();
+
+    let issuer_server = IssuerServer::<BlindRsa4096>::new();
+    let origin_server = OriginServer::<BlindRsa4096>::new();
+
+    let public_key = issuer_server
+        .create_keypair(rng, &issuer_key_store)
+        .await
+        .unwrap();
+    assert_eq!(public_key.components().n().len(), 512);
+
+    origin_key_store
+        .insert(
+            public_key_to_truncated_token_key_id(&public_key).unwrap(),
+            public_key.clone(),
+        )
+        .await;
+
+    let token_challenge = challenge(TokenType::PublicRsa4096);
+    let (token_request, token_state) =
+        TokenRequest::<BlindRsa4096>::new(rng, public_key, &token_challenge).unwrap();
+    assert_eq!(token_request.tls_serialized_len(), 2 + 1 + 512);
+
+    let token_response = issuer_server
+        .issue_token_response(&issuer_key_store, token_request)
+        .await
+        .unwrap();
+    assert_eq!(token_response.tls_serialized_len(), 512);
+
+    let token = token_response.issue_token(&token_state).unwrap();
+    assert_eq!(token.token_type(), TokenType::PublicRsa4096);
+    assert_eq!(token.challenge_digest(), &token_challenge.digest().unwrap());
+    assert_eq!(token.tls_serialized_len(), 2 + 32 + 32 + 32 + 512);
+
+    origin_server
+        .redeem_token(&origin_key_store, &nonce_store, token.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        origin_server
+            .redeem_token(&origin_key_store, &nonce_store, token)
+            .await,
+        Err(RedeemTokenError::DoubleSpending)
+    );
+}
+
+#[test]
+fn token_request_rejects_key_of_other_size() {
+    let rng = &mut rng();
+    let rsa4096_key = draft_rsa4096_key_pair().pk;
+    let rsa2048_key = KeyPair::<Sha384, PSS, Deterministic>::generate(rng, 2048)
+        .unwrap()
+        .pk;
+    let rsa2048_challenge = challenge(TokenType::PublicRsa2048);
+
+    assert_eq!(
+        TokenRequest::<BlindRsa2048>::new(rng, rsa4096_key, &rsa2048_challenge).unwrap_err(),
+        IssueTokenRequestError::KeySizeMismatch {
+            expected: 2048,
+            found: 4096,
+        }
+    );
+    assert_eq!(
+        TokenRequest::<BlindRsa4096>::new(rng, rsa2048_key, &challenge(TokenType::PublicRsa4096))
+            .unwrap_err(),
+        IssueTokenRequestError::KeySizeMismatch {
+            expected: 4096,
+            found: 2048,
+        }
+    );
+}
+
+#[test]
+fn token_request_rejects_challenge_of_other_type() {
+    let rng = &mut rng();
+    let rsa2048_challenge = challenge(TokenType::PublicRsa2048);
+
+    assert_eq!(
+        TokenRequest::<BlindRsa4096>::new(rng, draft_rsa4096_key_pair().pk, &rsa2048_challenge)
+            .unwrap_err(),
+        IssueTokenRequestError::InvalidTokenType {
+            expected: TokenType::PublicRsa4096,
+            found: TokenType::PublicRsa2048,
+        }
+    );
+}
+
+/// Encodes a token request with a zero blinded message of `nk` bytes.
+fn encode_token_request(token_type: TokenType, truncated_token_key_id: u8, nk: usize) -> Vec<u8> {
+    let mut bytes = (token_type as u16).to_be_bytes().to_vec();
+    bytes.push(truncated_token_key_id);
+    bytes.resize(bytes.len() + nk, 0);
+    bytes
+}
+
+#[tokio::test]
+async fn issuer_rejects_key_of_other_size() {
+    let rng = &mut rng();
+    let issuer_key_store = IssuerMemoryKeyStore::default();
+    let rsa2048_key_pair = KeyPair::<Sha384, PSS, Deterministic>::generate(rng, 2048).unwrap();
+    let truncated_token_key_id =
+        public_key_to_truncated_token_key_id(&rsa2048_key_pair.pk).unwrap();
+    issuer_key_store
+        .insert(truncated_token_key_id, rsa2048_key_pair)
+        .await;
+
+    let bytes = encode_token_request(TokenType::PublicRsa4096, truncated_token_key_id, 512);
+    let token_request = TokenRequest::<BlindRsa4096>::tls_deserialize_exact(&bytes).unwrap();
+
+    assert_eq!(
+        IssuerServer::<BlindRsa4096>::new()
+            .issue_token_response(&issuer_key_store, token_request)
+            .await,
+        Err(IssueTokenResponseError::KeySizeMismatch {
+            expected: 4096,
+            found: 2048,
+        })
+    );
+}
+
+#[tokio::test]
+async fn rsa4096_issuer_rejects_other_token_types() {
+    let issuer_key_store = IssuerMemoryKeyStore::default();
+    let issuer_server = IssuerServer::<BlindRsa4096>::new();
+
+    for token_type in [TokenType::PublicRsa2048, TokenType::PublicMetadata] {
+        // A metadata request decodes without extensions because the 4096-bit
+        // suite has no metadata token type.
+        let bytes = encode_token_request(token_type, 0, 512);
+        let token_request = TokenRequest::<BlindRsa4096>::tls_deserialize_exact(&bytes).unwrap();
+        assert!(token_request.extensions().is_none());
+
+        assert_eq!(
+            issuer_server
+                .issue_token_response(&issuer_key_store, token_request)
+                .await,
+            Err(IssueTokenResponseError::InvalidTokenType {
+                expected: TokenType::PublicRsa4096,
+                found: token_type,
+            })
+        );
+    }
+}
+
+#[test]
+fn rsa4096_token_request_rejects_wrong_length() {
+    let short = encode_token_request(TokenType::PublicRsa4096, 0, 256);
+    assert!(TokenRequest::<BlindRsa4096>::tls_deserialize_exact(&short).is_err());
+
+    let long = encode_token_request(TokenType::PublicRsa4096, 0, 513);
+    assert!(TokenRequest::<BlindRsa4096>::tls_deserialize_exact(&long).is_err());
+}
+
+/// A 2047-bit modulus has the same byte length as a 2048-bit modulus. The
+/// client and the issuer both reject it for token type 0x0002.
+#[tokio::test]
+async fn rsa2048_suite_rejects_2047_bit_key() {
+    let rng = &mut rng();
+    let sk = SecretKey::<Sha384, PSS, Deterministic>::new(PrivateKey::new(rng, 2047).unwrap());
+    let pk = sk.public_key().unwrap();
+
+    assert_eq!(
+        TokenRequest::<BlindRsa2048>::new(rng, pk.clone(), &challenge(TokenType::PublicRsa2048))
+            .unwrap_err(),
+        IssueTokenRequestError::KeySizeMismatch {
+            expected: 2048,
+            found: 2047,
+        }
+    );
+
+    let issuer_key_store = IssuerMemoryKeyStore::default();
+    let truncated_token_key_id = public_key_to_truncated_token_key_id(&pk).unwrap();
+    issuer_key_store
+        .insert(truncated_token_key_id, KeyPair { sk, pk })
+        .await;
+    let bytes = encode_token_request(TokenType::PublicRsa2048, truncated_token_key_id, 256);
+    let token_request = TokenRequest::<BlindRsa2048>::tls_deserialize_exact(&bytes).unwrap();
+
+    assert_eq!(
+        IssuerServer::<BlindRsa2048>::new()
+            .issue_token_response(&issuer_key_store, token_request)
+            .await,
+        Err(IssueTokenResponseError::KeySizeMismatch {
+            expected: 2048,
+            found: 2047,
+        })
+    );
+}
+
+/// A cipher suite defined outside the crate. `TokenType` has no metadata
+/// token type besides 0xDA7A. We borrow an unrelated one to tell them apart.
+#[derive(Debug, Clone, PartialEq)]
+struct OtherMetadataSuite;
+
+impl PublicCipherSuite for OtherMetadataSuite {
+    const TOKEN_TYPE: TokenType = TokenType::PublicRsa4096;
+    const METADATA_TOKEN_TYPE: Option<TokenType> = Some(TokenType::PrivateRistretto255);
+    type Nk = U512;
+}
+
+/// The issuer accepts the token type that the decoder reads extensions for.
+#[tokio::test]
+async fn issuer_accepts_metadata_token_type_of_suite() {
+    let mut bytes = encode_token_request(TokenType::PrivateRistretto255, 0, 512);
+    bytes.extend(
+        Extensions::new(vec![])
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap(),
+    );
+    let token_request = TokenRequest::<OtherMetadataSuite>::tls_deserialize_exact(&bytes).unwrap();
+    assert!(token_request.extensions().is_some());
+
+    // The request passes the token type check and stops at the empty key store.
+    assert_eq!(
+        IssuerServer::<OtherMetadataSuite>::new()
+            .issue_token_response(&IssuerMemoryKeyStore::default(), token_request)
+            .await,
+        Err(IssueTokenResponseError::KeyIdNotFound)
+    );
+}
+
+/// Issues a token of the cipher suite `V` with the given issuer key pair.
+async fn issue_token<V: PublicCipherSuite>(
+    key_pair: KeyPair<Sha384, PSS, Deterministic>,
+) -> PublicToken<V> {
+    let rng = &mut rng();
+    let issuer_key_store = IssuerMemoryKeyStore::default();
+    let public_key = key_pair.pk.clone();
+    issuer_key_store
+        .insert(
+            public_key_to_truncated_token_key_id(&public_key).unwrap(),
+            key_pair,
+        )
+        .await;
+
+    let (token_request, token_state) =
+        TokenRequest::<V>::new(rng, public_key, &challenge(V::TOKEN_TYPE)).unwrap();
+    IssuerServer::<V>::new()
+        .issue_token_response(&issuer_key_store, token_request)
+        .await
+        .unwrap()
+        .issue_token(&token_state)
+        .unwrap()
+}
+
+/// The RSA library rejects a signature whose length differs from the modulus
+/// of the key. We rely on that check in `verify_token`.
+#[tokio::test]
+async fn verify_token_rejects_key_of_other_size() {
+    let rng = &mut rng();
+    let rsa4096_key_pair = draft_rsa4096_key_pair();
+    let rsa2048_key_pair = KeyPair::<Sha384, PSS, Deterministic>::generate(rng, 2048).unwrap();
+    let rsa4096_key = rsa4096_key_pair.pk.clone();
+    let rsa2048_key = rsa2048_key_pair.pk.clone();
+    let rsa4096_token = issue_token::<BlindRsa4096>(rsa4096_key_pair).await;
+    let rsa2048_token = issue_token::<BlindRsa2048>(rsa2048_key_pair).await;
+
+    verify_token::<BlindRsa4096>(&rsa4096_key, &rsa4096_token).unwrap();
+    verify_token::<BlindRsa2048>(&rsa2048_key, &rsa2048_token).unwrap();
+    assert_eq!(
+        verify_token::<BlindRsa4096>(&rsa2048_key, &rsa4096_token),
+        Err(RedeemTokenError::InvalidSignature {
+            token_type: TokenType::PublicRsa4096,
+        })
+    );
+    assert_eq!(
+        verify_token::<BlindRsa2048>(&rsa4096_key, &rsa2048_token),
+        Err(RedeemTokenError::InvalidSignature {
+            token_type: TokenType::PublicRsa2048,
+        })
+    );
+}
+
+/// An origin may hold a 2048-bit key under the truncated key ID of a 0x0006
+/// token. The origin rejects the token with that key and releases the nonce.
+#[tokio::test]
+async fn rsa4096_origin_skips_2048_bit_key_with_same_truncated_id() {
+    let rng = &mut rng();
+    let rsa4096_key_pair = draft_rsa4096_key_pair();
+    let rsa4096_key = rsa4096_key_pair.pk.clone();
+    let truncated_token_key_id = public_key_to_truncated_token_key_id(&rsa4096_key).unwrap();
+    let token = issue_token::<BlindRsa4096>(rsa4096_key_pair).await;
+
+    let origin_key_store = OriginMemoryKeyStore::default();
+    let rsa2048_key = KeyPair::<Sha384, PSS, Deterministic>::generate(rng, 2048)
+        .unwrap()
+        .pk;
+    origin_key_store
+        .insert(truncated_token_key_id, rsa2048_key)
+        .await;
+    let nonce_store = MemoryNonceStore::default();
+    let origin_server = OriginServer::<BlindRsa4096>::new();
+
+    assert_eq!(
+        origin_server
+            .redeem_token(&origin_key_store, &nonce_store, token.clone())
+            .await,
+        Err(RedeemTokenError::InvalidSignature {
+            token_type: TokenType::PublicRsa4096,
+        })
+    );
+
+    // The same token redeems once the store also holds the 4096-bit key.
+    origin_key_store
+        .insert(truncated_token_key_id, rsa4096_key)
+        .await;
+    origin_server
+        .redeem_token(&origin_key_store, &nonce_store, token)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -217,8 +526,8 @@ async fn redeem_token_supports_multiple_public_keys_per_truncated_id() {
     let origin_key_store = OriginMemoryKeyStore::default();
     let nonce_store = MemoryNonceStore::default();
 
-    let issuer_server = IssuerServer::new();
-    let origin_server = OriginServer::new();
+    let issuer_server = IssuerServer::<BlindRsa2048>::new();
+    let origin_server = OriginServer::<BlindRsa2048>::new();
 
     const TRUNCATED_TOKEN_KEY_ID_HEX: &str = "cd";
     const INITIAL_PUBLIC_KEY_SPKI_DER_HEX: &str = "30820152303d06092a864886f70d01010a3030a00d300b0609608648016503040202a11a301806092a864886f70d010108300b0609608648016503040202a2030201300382010f003082010a0282010100abda72d4e29a23d84d1423e567aa9a1e7a6fa10fd6fddb7d2d6806369fe36b3e038bc7dbdb54cc3fd80069e1978feb0d2e7f8c6f3c8dc9358ddb00dd86024d25721e7cb216fef8f8d0d6772e2afffb47312ef593598fbdcd35ada526d36d708eb63352bc7921265df2b69bff1367f5c1f93248e2ff82b9ee8a2cea1755691a4447cb02072cf227a5743d3ee365ebdf40ac54d71c385cfb1e4c8c1cfa827b81438f7bf915235b8a8ceb8826392ca96d551392419366fc2be13654532556da13d50fd630c74c850871d537f6b9583b661165d42f92973dcbd1fb7307cf3fffbee43764f778ca29a6735b081f2060ec50ea1e101fae72ebc2f978c9d341df90d1930203010001";
@@ -254,7 +563,7 @@ async fn redeem_token_supports_multiple_public_keys_per_truncated_id() {
         .await;
 
     let token_challenge = TokenChallenge::new(
-        TokenType::Public,
+        TokenType::PublicRsa2048,
         "example.com",
         None,
         &["example.com".to_string()],
@@ -335,8 +644,8 @@ async fn public_metadata_tokens() {
     let nonce_store = MemoryNonceStore::default();
 
     // Server: Create servers for issuer and origin
-    let issuer_server = IssuerServer::new();
-    let origin_server = OriginServer::new();
+    let issuer_server = IssuerServer::<BlindRsa2048>::new();
+    let origin_server = OriginServer::<BlindRsa2048>::new();
 
     // Issuer server: Create a new keypair
     let key_pair = KeyPair {

@@ -41,7 +41,7 @@ impl DeterministicRng {
         }
     }
 
-    /// Returns the nonce.
+    /// Returns the random blind drawn after the given blind, if any.
     pub fn additional_blind(&self) -> Option<&[u8]> {
         self.additional_blind.as_deref()
     }
@@ -61,11 +61,8 @@ impl DeterministicRng {
                 self.step = RngStep::AdditionalBlind;
             }
             RngStep::AdditionalBlind => {
-                let mut ab = [0u8; 256];
-                DefaultRng.try_fill_bytes(&mut ab)?;
-                dest.copy_from_slice(&ab);
-                self.additional_blind = Some(ab.to_vec());
-                self.step = RngStep::AdditionalBlind;
+                DefaultRng.try_fill_bytes(dest)?;
+                self.additional_blind = Some(dest.to_vec());
             }
         }
         Ok(())

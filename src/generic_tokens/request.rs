@@ -5,17 +5,34 @@ use std::io::Read;
 use tls_codec::{Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize};
 use voprf::Ristretto255;
 
-use crate::{TokenType, common::errors::SerializationError};
+use crate::{
+    TokenType,
+    common::errors::SerializationError,
+    public_tokens::{BlindRsa2048, BlindRsa4096},
+};
 
 /// State that is kept between the token requests and token responses.
 #[derive(Debug)]
 pub enum GenericTokenState {
     /// Private p384 token state
     PrivateP384(Box<crate::private_tokens::TokenState<NistP384>>),
-    /// Public token state
-    Public(Box<crate::public_tokens::TokenState>),
+    /// Public token state with a 2048-bit RSA modulus
+    PublicRsa2048(Box<crate::public_tokens::TokenState<BlindRsa2048>>),
     /// Private ristretto255 token state
     PrivateRistretto255(Box<crate::private_tokens::request::TokenState<Ristretto255>>),
+    /// Public token state with a 4096-bit RSA modulus
+    PublicRsa4096(Box<crate::public_tokens::TokenState<BlindRsa4096>>),
+}
+
+impl GenericTokenState {
+    pub(super) fn token_type(&self) -> TokenType {
+        match self {
+            GenericTokenState::PrivateP384(_) => TokenType::PrivateP384,
+            GenericTokenState::PublicRsa2048(_) => TokenType::PublicRsa2048,
+            GenericTokenState::PrivateRistretto255(_) => TokenType::PrivateRistretto255,
+            GenericTokenState::PublicRsa4096(_) => TokenType::PublicRsa4096,
+        }
+    }
 }
 
 impl From<crate::private_tokens::TokenState<NistP384>> for GenericTokenState {
@@ -30,9 +47,15 @@ impl From<crate::private_tokens::TokenState<Ristretto255>> for GenericTokenState
     }
 }
 
-impl From<crate::public_tokens::TokenState> for GenericTokenState {
-    fn from(state: crate::public_tokens::TokenState) -> Self {
-        GenericTokenState::Public(Box::new(state))
+impl From<crate::public_tokens::TokenState<BlindRsa2048>> for GenericTokenState {
+    fn from(state: crate::public_tokens::TokenState<BlindRsa2048>) -> Self {
+        GenericTokenState::PublicRsa2048(Box::new(state))
+    }
+}
+
+impl From<crate::public_tokens::TokenState<BlindRsa4096>> for GenericTokenState {
+    fn from(state: crate::public_tokens::TokenState<BlindRsa4096>) -> Self {
+        GenericTokenState::PublicRsa4096(Box::new(state))
     }
 }
 
@@ -88,6 +111,9 @@ impl GenericBatchTokenRequestBuilder {
 ///        case (0x0002): /* Type Blind RSA (2048-bit), RFC 9578 */
 ///           uint8_t truncated_token_key_id;
 ///           uint8_t blinded_msg[Nk];
+///        case (0x0006): /* Type Blind RSA (4096-bit), draft-meunier-privacypass-blindrsa-4096 */
+///           uint8_t truncated_token_key_id;
+///           uint8_t blinded_msg[Nk];
 ///     }
 ///  } TokenRequest;
 /// ```
@@ -96,9 +122,11 @@ pub enum GenericTokenRequest {
     /// Type VOPRF(P-384, SHA-384), RFC 9578
     PrivateP384(Box<crate::private_tokens::TokenRequest<NistP384>>),
     /// Type Blind RSA (2048-bit), RFC 9578
-    Public(Box<crate::public_tokens::TokenRequest>),
+    PublicRsa2048(Box<crate::public_tokens::TokenRequest<BlindRsa2048>>),
     /// Type VOPRF(Ristretto255, SHA-512), RFC XXXX
     PrivateRistretto255(Box<crate::private_tokens::TokenRequest<Ristretto255>>),
+    /// Type Blind RSA (4096-bit), draft-meunier-privacypass-blindrsa-4096
+    PublicRsa4096(Box<crate::public_tokens::TokenRequest<BlindRsa4096>>),
 }
 
 impl From<crate::private_tokens::TokenRequest<NistP384>> for GenericTokenRequest {
@@ -107,9 +135,15 @@ impl From<crate::private_tokens::TokenRequest<NistP384>> for GenericTokenRequest
     }
 }
 
-impl From<crate::public_tokens::TokenRequest> for GenericTokenRequest {
-    fn from(token_request: crate::public_tokens::TokenRequest) -> Self {
-        GenericTokenRequest::Public(Box::new(token_request))
+impl From<crate::public_tokens::TokenRequest<BlindRsa2048>> for GenericTokenRequest {
+    fn from(token_request: crate::public_tokens::TokenRequest<BlindRsa2048>) -> Self {
+        GenericTokenRequest::PublicRsa2048(Box::new(token_request))
+    }
+}
+
+impl From<crate::public_tokens::TokenRequest<BlindRsa4096>> for GenericTokenRequest {
+    fn from(token_request: crate::public_tokens::TokenRequest<BlindRsa4096>) -> Self {
+        GenericTokenRequest::PublicRsa4096(Box::new(token_request))
     }
 }
 
@@ -152,10 +186,11 @@ impl Size for GenericTokenRequest {
     fn tls_serialized_len(&self) -> usize {
         match self {
             GenericTokenRequest::PrivateP384(token_request) => token_request.tls_serialized_len(),
-            GenericTokenRequest::Public(token_request) => token_request.tls_serialized_len(),
+            GenericTokenRequest::PublicRsa2048(token_request) => token_request.tls_serialized_len(),
             GenericTokenRequest::PrivateRistretto255(token_request) => {
                 token_request.tls_serialized_len()
             }
+            GenericTokenRequest::PublicRsa4096(token_request) => token_request.tls_serialized_len(),
         }
     }
 }
@@ -164,8 +199,13 @@ impl Serialize for GenericTokenRequest {
     fn tls_serialize<W: std::io::Write>(&self, writer: &mut W) -> Result<usize, tls_codec::Error> {
         match self {
             GenericTokenRequest::PrivateP384(token_request) => token_request.tls_serialize(writer),
-            GenericTokenRequest::Public(token_request) => token_request.tls_serialize(writer),
+            GenericTokenRequest::PublicRsa2048(token_request) => {
+                token_request.tls_serialize(writer)
+            }
             GenericTokenRequest::PrivateRistretto255(token_request) => {
+                token_request.tls_serialize(writer)
+            }
+            GenericTokenRequest::PublicRsa4096(token_request) => {
                 token_request.tls_serialize(writer)
             }
         }
@@ -187,10 +227,10 @@ impl Deserialize for GenericTokenRequest {
                     crate::private_tokens::TokenRequest::tls_deserialize(&mut all_bytes)?;
                 Ok(GenericTokenRequest::PrivateP384(Box::new(token_request)))
             }
-            TokenType::Public => {
+            TokenType::PublicRsa2048 => {
                 let token_request =
                     crate::public_tokens::TokenRequest::tls_deserialize(&mut all_bytes)?;
-                Ok(GenericTokenRequest::Public(Box::new(token_request)))
+                Ok(GenericTokenRequest::PublicRsa2048(Box::new(token_request)))
             }
             TokenType::PrivateRistretto255 => {
                 let token_request =
@@ -199,7 +239,12 @@ impl Deserialize for GenericTokenRequest {
                     token_request,
                 )))
             }
-            _ => Err(tls_codec::Error::DecodingError(format!(
+            TokenType::PublicRsa4096 => {
+                let token_request =
+                    crate::public_tokens::TokenRequest::tls_deserialize(&mut all_bytes)?;
+                Ok(GenericTokenRequest::PublicRsa4096(Box::new(token_request)))
+            }
+            TokenType::PublicMetadata => Err(tls_codec::Error::DecodingError(format!(
                 "Unsupported token type: {:?}",
                 token_type
             ))),

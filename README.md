@@ -13,9 +13,15 @@ with an async API.
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------- | ----------------------------------------- |
 | Privately Verifiable                     | [RFC 9578 &sect;5](https://www.rfc-editor.org/rfc/rfc9578.html#section-5)                                                                                    | VOPRF               | P384-SHA384, Ristretto255-SHA512          |
 | Publicly Verifiable                      | [RFC 9578 &sect;6](https://www.rfc-editor.org/rfc/rfc9578.html#section-6)                                                                                    | Blind RSA           | RSA-2048, SHA-384, PSS                    |
+| Publicly Verifiable (4096-bit)           | [draft-meunier-privacypass-blindrsa-4096 &sect;2](https://www.ietf.org/archive/id/draft-meunier-privacypass-blindrsa-4096-00.html#section-2)                 | Blind RSA           | RSA-4096, SHA-384, PSS                    |
 | Publicly Verifiable with Public Metadata | [draft-ietf-privacypass-public-metadata-issuance &sect;6](https://www.ietf.org/archive/id/draft-ietf-privacypass-public-metadata-issuance-03.html#section-6) | Partially-Blind RSA | RSA-2048, SHA-384, PSS                    |
 | Amortized (Batch VOPRF)                  | [draft-ietf-privacypass-batched-tokens &sect;5](https://www.ietf.org/archive/id/draft-ietf-privacypass-batched-tokens-04.html#section-5)                     | VOPRF               | P384-SHA384, Ristretto255-SHA512          |
 | Generic Batch                            | [draft-ietf-privacypass-batched-tokens &sect;6](https://www.ietf.org/archive/id/draft-ietf-privacypass-batched-tokens-04.html#section-6)                     | Mixed               | All of the above (except public metadata) |
+
+The publicly verifiable token types take the modulus size as a type
+parameter, `BlindRsa2048` for token type 0x0002 or `BlindRsa4096` for
+token type 0x0006. The 4096-bit draft suggests 0x0006, and IANA has not
+assigned it yet.
 
 The `auth` module provides construction and parsing of the HTTP
 `WWW-Authenticate` / `Authorization` headers used in the Privacy Pass

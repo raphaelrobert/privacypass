@@ -98,6 +98,14 @@ pub enum IssueTokenRequestError {
         /// Actual token type found in the request.
         found: TokenType,
     },
+    #[error("RSA key size mismatch: expected a {expected}-bit modulus, found {found} bits")]
+    /// Error when the RSA modulus of the public key does not match the token type.
+    KeySizeMismatch {
+        /// Modulus length in bits that the token type requires.
+        expected: usize,
+        /// Modulus length in bits of the given public key.
+        found: usize,
+    },
 }
 
 /// Errors that can occur when issuing a deterministic token request.
@@ -175,6 +183,14 @@ pub enum IssueTokenResponseError {
         expected: TokenType,
         /// Actual token type found in the request.
         found: TokenType,
+    },
+    #[error("RSA key size mismatch: expected a {expected}-bit modulus, found {found} bits")]
+    /// Error when the RSA modulus of the stored issuer key does not match the token type.
+    KeySizeMismatch {
+        /// Modulus length in bits that the token type requires.
+        expected: usize,
+        /// Modulus length in bits of the stored key.
+        found: usize,
     },
     #[error("Batch size {size} exceeds maximum {max}")]
     /// Error when the batch size exceeds the server's configured limit.
