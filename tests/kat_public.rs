@@ -11,7 +11,7 @@ use privacypass::{
     Nonce,
     auth::authenticate::TokenChallenge,
     public_tokens::{
-        BlindRsa2048, BlindRsa4096, PublicCipherSuite, PublicToken, TokenRequest,
+        BlindRsa2048, BlindRsa4096, PublicCipherSuite, PublicToken, TokenRequest, TokenState,
         det_rng::DeterministicRng, public_key_to_truncated_token_key_id, server::*,
     },
     test_utils::{
@@ -83,26 +83,8 @@ pub(crate) async fn evaluate_vector<V: PublicCipherSuite>(vector: PublicTokenTes
     let issuer_server = IssuerServer::<V>::new();
     let origin_server = OriginServer::<V>::new();
 
-    // Keys
-    let sec_key =
-        SecretKey::<Sha384, PSS, Deterministic>::from_pem(&String::from_utf8_lossy(&vector.sk_s))
-            .unwrap();
-    let pub_key = PublicKey::<Sha384, PSS, Deterministic>::from_spki(&vector.pk_s).unwrap();
-
-    // KAT: Check public key
-    // Derive the public key from the private and compare it
-    assert_eq!(
-        sec_key.public_key().unwrap().to_spki().unwrap(),
-        pub_key.to_spki().unwrap()
-    );
-
-    // Serialize the public key and compare it
-    assert_eq!(serialize_public_key(&pub_key).unwrap(), vector.pk_s);
-
-    let keypair = KeyPair {
-        sk: sec_key,
-        pk: pub_key.clone(),
-    };
+    let (keypair, token_request, token_state) = evaluate_token_request::<V>(&vector);
+    let pub_key = keypair.pk.clone();
 
     // Issuer server: Set the keypair
     issuer_server
@@ -114,27 +96,9 @@ pub(crate) async fn evaluate_vector<V: PublicCipherSuite>(vector: PublicTokenTes
     origin_key_store
         .insert(
             public_key_to_truncated_token_key_id(&pub_key).unwrap(),
-            pub_key.clone(),
+            pub_key,
         )
         .await;
-
-    // Prepare the deterministic number generator
-    let mut blind = vector.blind.clone();
-    blind.reverse();
-
-    let det_rng = &mut DeterministicRng::new(vector.nonce.clone(), vector.salt.clone(), blind);
-
-    let token_challenge = TokenChallenge::deserialize(vector.token_challenge.as_slice()).unwrap();
-    let challenge_digest: [u8; 32] = token_challenge.digest().unwrap();
-
-    // KAT: Check token challenge type
-    assert_eq!(token_challenge.token_type(), V::TOKEN_TYPE);
-
-    let (token_request, token_state) =
-        TokenRequest::<V>::new(det_rng, pub_key, &token_challenge).unwrap();
-
-    // KAT: Check token request
-    assert_round_trip(&token_request, &vector.token_request);
 
     // Issuer server: Issue a TokenResponse
     let token_response = issuer_server
@@ -149,7 +113,8 @@ pub(crate) async fn evaluate_vector<V: PublicCipherSuite>(vector: PublicTokenTes
     let token = token_response.issue_token(&token_state).unwrap();
 
     // Compare the challenge digest
-    assert_eq!(token.challenge_digest(), &challenge_digest);
+    let token_challenge = TokenChallenge::deserialize(vector.token_challenge.as_slice()).unwrap();
+    assert_eq!(token.challenge_digest(), &token_challenge.digest().unwrap());
 
     // Origin server: Redeem the token
     assert!(
@@ -175,6 +140,57 @@ fn assert_round_trip<T: TlsSerializeTrait + TlsDeserializeTrait + PartialEq + De
 ) {
     assert_eq!(value.tls_serialize_detached().unwrap(), bytes);
     assert_eq!(&T::tls_deserialize_exact(bytes).unwrap(), value);
+}
+
+/// Derives the token request from the vector keys and the deterministic vector inputs.
+///
+/// Checks the public key, the token challenge type and the token request against the vector.
+/// The `token_response` and `token` fields stay unread.
+pub(crate) fn evaluate_token_request<V: PublicCipherSuite>(
+    vector: &PublicTokenTestVector,
+) -> (
+    KeyPair<Sha384, PSS, Deterministic>,
+    TokenRequest<V>,
+    TokenState<V>,
+) {
+    // Keys
+    let sec_key =
+        SecretKey::<Sha384, PSS, Deterministic>::from_pem(&String::from_utf8_lossy(&vector.sk_s))
+            .unwrap();
+    let pub_key = PublicKey::<Sha384, PSS, Deterministic>::from_spki(&vector.pk_s).unwrap();
+
+    // KAT: Check public key
+    // Derive the public key from the private and compare it
+    assert_eq!(
+        sec_key.public_key().unwrap().to_spki().unwrap(),
+        pub_key.to_spki().unwrap()
+    );
+
+    // Serialize the public key and compare it
+    assert_eq!(serialize_public_key(&pub_key).unwrap(), vector.pk_s);
+
+    // Prepare the deterministic number generator
+    let mut blind = vector.blind.clone();
+    blind.reverse();
+
+    let det_rng = &mut DeterministicRng::new(vector.nonce.clone(), vector.salt.clone(), blind);
+
+    let token_challenge = TokenChallenge::deserialize(vector.token_challenge.as_slice()).unwrap();
+
+    // KAT: Check token challenge type
+    assert_eq!(token_challenge.token_type(), V::TOKEN_TYPE);
+
+    let (token_request, token_state) =
+        TokenRequest::<V>::new(det_rng, pub_key.clone(), &token_challenge).unwrap();
+
+    // KAT: Check token request
+    assert_round_trip(&token_request, &vector.token_request);
+
+    let keypair = KeyPair {
+        sk: sec_key,
+        pk: pub_key,
+    };
+    (keypair, token_request, token_state)
 }
 
 #[tokio::test]

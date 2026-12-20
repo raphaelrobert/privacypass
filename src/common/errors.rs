@@ -200,6 +200,9 @@ pub enum IssueTokenResponseError {
         /// Actual batch size in the request.
         size: usize,
     },
+    #[error("Batch contains no token requests")]
+    /// Error when a batch contains no token requests.
+    EmptyBatch,
     #[error("Extension serialization error")]
     /// Error when serializing Extensions fails
     ExtensionSerializationError {

@@ -1,4 +1,3 @@
-use futures::stream::{self, StreamExt};
 use kat_private::generate_kat_private_token;
 use kat_public::generate_kat_public_token;
 use p384::NistP384;
@@ -16,6 +15,7 @@ use privacypass::{
     },
     private_tokens,
     public_tokens::{self, BlindRsa2048},
+    test_utils::private_memory_store::MemoryKeyStoreVoprf,
 };
 
 mod kat_private;
@@ -68,7 +68,7 @@ where
     serializer.serialize_str(&s)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Issuance {
     #[serde(
         deserialize_with = "hex_str_to_u16",
@@ -88,8 +88,8 @@ struct Issuance {
     blind: Vec<u8>,
     #[serde(with = "option_hex", default)]
     salt: Option<Vec<u8>>,
-    #[serde(with = "hex")]
-    token: Vec<u8>,
+    #[serde(with = "option_hex")]
+    token: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -125,88 +125,174 @@ async fn evaluate_kat(list: Vec<GenericTokenTestVector>) {
             GenericBatchTokenResponse::tls_deserialize(&mut vector.token_response.as_slice())
                 .unwrap();
 
-        stream::iter(
-            vector
-                .issuance
-                .iter()
-                .zip(batch_token_request.clone().token_requests)
-                .zip(batch_token_response.clone().token_responses),
-        )
-        .for_each(
-            async move |((issuance, generic_token_request), generic_token_response): (
-                (&Issuance, GenericTokenRequest),
-                OptionalTokenResponse,
-            )| {
-                match generic_token_request {
-                    GenericTokenRequest::PrivateP384(token_request) => {
-                        let generic_token_response = generic_token_response.token_response.unwrap();
-                        let GenericTokenResponse::PrivateP384(token_response) =
-                            generic_token_response
-                        else {
-                            unreachable!("Expected a PrivateTokenResponse");
-                        };
-                        let private_token_test_vector = kat_private::PrivateTokenTestVector {
-                            sk_s: issuance.sk_s.clone(),
-                            pk_s: issuance.pk_s.clone(),
-                            token_challenge: issuance.token_challenge.clone(),
-                            nonce: issuance.nonce.clone(),
-                            blind: issuance.blind.clone(),
-                            token_request: token_request.tls_serialize_detached().unwrap(),
-                            token_response: token_response.tls_serialize_detached().unwrap(),
-                            token: issuance.token.clone(),
-                        };
+        // KAT: Check the batch encodings, including absent token responses
+        assert_eq!(
+            batch_token_request.tls_serialize_detached().unwrap(),
+            vector.token_request
+        );
+        assert_eq!(
+            batch_token_response.tls_serialize_detached().unwrap(),
+            vector.token_response
+        );
+        assert_eq!(
+            vector.issuance.len(),
+            batch_token_request.token_requests.len()
+        );
+        assert_eq!(
+            vector.issuance.len(),
+            batch_token_response.token_responses.len()
+        );
 
-                        kat_private::evaluate_vector::<NistP384>(private_token_test_vector).await;
-                    }
-                    GenericTokenRequest::PublicRsa2048(token_request) => {
-                        let generic_token_response = generic_token_response.token_response.unwrap();
-                        let GenericTokenResponse::PublicRsa2048(token_response) =
-                            generic_token_response
-                        else {
-                            unreachable!("Expected a PublicTokenResponse");
-                        };
-                        let public_token_test_vector = kat_public::PublicTokenTestVector {
-                            sk_s: issuance.sk_s.clone(),
-                            pk_s: issuance.pk_s.clone(),
-                            token_challenge: issuance.token_challenge.clone(),
-                            nonce: issuance.nonce.clone(),
-                            blind: issuance.blind.clone(),
-                            salt: issuance.salt.clone().unwrap(),
-                            token_request: token_request.tls_serialize_detached().unwrap(),
-                            token_response: token_response.tls_serialize_detached().unwrap(),
-                            token: issuance.token.clone(),
-                        };
+        for ((mut issuance, generic_token_request), optional_token_response) in vector
+            .issuance
+            .into_iter()
+            .zip(batch_token_request.token_requests)
+            .zip(batch_token_response.token_responses)
+        {
+            match (
+                optional_token_response.token_response,
+                issuance.token.take(),
+            ) {
+                (Some(generic_token_response), Some(token)) => {
+                    evaluate_issued_token(
+                        issuance,
+                        generic_token_request,
+                        generic_token_response,
+                        token,
+                    )
+                    .await;
+                }
+                (None, None) => evaluate_withheld_token(issuance, generic_token_request).await,
+                (Some(_), None) | (None, Some(_)) => panic!(
+                    "The vector token and the token response for token type {:04x} disagree \
+                     on whether the token was issued",
+                    issuance.token_type
+                ),
+            }
+        }
+    }
+}
 
-                        kat_public::evaluate_vector::<BlindRsa2048>(public_token_test_vector).await;
-                    }
-                    GenericTokenRequest::PrivateRistretto255(token_request) => {
-                        let generic_token_response = generic_token_response.token_response.unwrap();
-                        let GenericTokenResponse::PrivateRistretto255(token_response) =
-                            generic_token_response
-                        else {
-                            unreachable!("Expected a PrivateTokenResponse");
-                        };
-                        let private_token_test_vector = kat_private::PrivateTokenTestVector {
-                            sk_s: issuance.sk_s.clone(),
-                            pk_s: issuance.pk_s.clone(),
-                            token_challenge: issuance.token_challenge.clone(),
-                            nonce: issuance.nonce.clone(),
-                            blind: issuance.blind.clone(),
-                            token_request: token_request.tls_serialize_detached().unwrap(),
-                            token_response: token_response.tls_serialize_detached().unwrap(),
-                            token: issuance.token.clone(),
-                        };
+async fn evaluate_issued_token(
+    issuance: Issuance,
+    generic_token_request: GenericTokenRequest,
+    generic_token_response: GenericTokenResponse,
+    token: Vec<u8>,
+) {
+    match generic_token_request {
+        GenericTokenRequest::PrivateP384(token_request) => {
+            let GenericTokenResponse::PrivateP384(token_response) = generic_token_response else {
+                unreachable!("Expected a PrivateTokenResponse");
+            };
+            evaluate_private_token(issuance, &token_request, &token_response, token).await;
+        }
+        GenericTokenRequest::PublicRsa2048(token_request) => {
+            let GenericTokenResponse::PublicRsa2048(token_response) = generic_token_response else {
+                unreachable!("Expected a PublicTokenResponse");
+            };
+            let token_response = token_response.tls_serialize_detached().unwrap();
+            let public_token_test_vector =
+                public_token_test_vector(issuance, &token_request, token_response, token);
 
-                        kat_private::evaluate_vector::<Ristretto255>(private_token_test_vector)
-                            .await;
-                    }
-                    GenericTokenRequest::PublicRsa4096(_) => {
-                        unreachable!("The generic test vectors contain no 0x0006 tokens")
-                    }
-                };
-            },
-        )
-        .await;
+            kat_public::evaluate_vector::<BlindRsa2048>(public_token_test_vector).await;
+        }
+        GenericTokenRequest::PrivateRistretto255(token_request) => {
+            let GenericTokenResponse::PrivateRistretto255(token_response) = generic_token_response
+            else {
+                unreachable!("Expected a PrivateTokenResponse");
+            };
+            evaluate_private_token(issuance, &token_request, &token_response, token).await;
+        }
+        GenericTokenRequest::PublicRsa4096(_) => {
+            unreachable!("The generic test vectors contain no 0x0006 tokens")
+        }
+    }
+}
+
+async fn evaluate_private_token<CS: PrivateCipherSuite>(
+    issuance: Issuance,
+    token_request: &private_tokens::TokenRequest<CS>,
+    token_response: &private_tokens::TokenResponse<CS>,
+    token: Vec<u8>,
+) {
+    let token_response = token_response.tls_serialize_detached().unwrap();
+    let private_token_test_vector =
+        private_token_test_vector(issuance, token_request, token_response, token);
+
+    kat_private::evaluate_vector::<CS>(private_token_test_vector).await;
+}
+
+/// Checks the parameters of a token that the Issuer withheld.
+///
+/// The vector contains no token response or token for a withheld token. The token request is
+/// the only output left to check. The request checks leave the empty fields unread.
+async fn evaluate_withheld_token(issuance: Issuance, generic_token_request: GenericTokenRequest) {
+    match generic_token_request {
+        GenericTokenRequest::PrivateP384(token_request) => {
+            evaluate_withheld_private_token(issuance, &token_request).await;
+        }
+        GenericTokenRequest::PublicRsa2048(token_request) => {
+            let public_token_test_vector =
+                public_token_test_vector(issuance, &token_request, Vec::new(), Vec::new());
+            kat_public::evaluate_token_request::<BlindRsa2048>(&public_token_test_vector);
+        }
+        GenericTokenRequest::PrivateRistretto255(token_request) => {
+            evaluate_withheld_private_token(issuance, &token_request).await;
+        }
+        GenericTokenRequest::PublicRsa4096(_) => {
+            unreachable!("The generic test vectors contain no 0x0006 tokens")
+        }
+    }
+}
+
+async fn evaluate_withheld_private_token<CS: PrivateCipherSuite>(
+    issuance: Issuance,
+    token_request: &private_tokens::TokenRequest<CS>,
+) {
+    let private_token_test_vector =
+        private_token_test_vector(issuance, token_request, Vec::new(), Vec::new());
+    kat_private::evaluate_token_request(
+        &private_tokens::server::Server::new(),
+        &MemoryKeyStoreVoprf::<CS>::default(),
+        &private_token_test_vector,
+    )
+    .await;
+}
+
+fn private_token_test_vector<CS: PrivateCipherSuite>(
+    issuance: Issuance,
+    token_request: &private_tokens::TokenRequest<CS>,
+    token_response: Vec<u8>,
+    token: Vec<u8>,
+) -> kat_private::PrivateTokenTestVector {
+    kat_private::PrivateTokenTestVector {
+        sk_s: issuance.sk_s,
+        pk_s: issuance.pk_s,
+        token_challenge: issuance.token_challenge,
+        nonce: issuance.nonce,
+        blind: issuance.blind,
+        token_request: token_request.tls_serialize_detached().unwrap(),
+        token_response,
+        token,
+    }
+}
+
+fn public_token_test_vector(
+    issuance: Issuance,
+    token_request: &public_tokens::TokenRequest<BlindRsa2048>,
+    token_response: Vec<u8>,
+    token: Vec<u8>,
+) -> kat_public::PublicTokenTestVector {
+    kat_public::PublicTokenTestVector {
+        sk_s: issuance.sk_s,
+        pk_s: issuance.pk_s,
+        token_challenge: issuance.token_challenge,
+        nonce: issuance.nonce,
+        blind: issuance.blind,
+        salt: issuance.salt.unwrap(),
+        token_request: token_request.tls_serialize_detached().unwrap(),
+        token_response,
+        token,
     }
 }
 
@@ -237,12 +323,15 @@ async fn write_kat_generic_token() {
 }
 
 async fn generate_kat_generic_token_1() -> GenericTokenTestVector {
-    let (issuance1, request1, response1) = generate_private_token::<NistP384>().await;
+    // We withhold the first token to match the partial issuance in generic test vector 6 of
+    // the batched tokens draft.
+    let (mut issuance1, request1, _) = generate_private_token::<NistP384>().await;
+    issuance1.token = None;
     let (issuance2, request2, response2) = generate_public_token().await;
 
     batch_generated_tokens(vec![
-        (issuance1, request1, response1),
-        (issuance2, request2, response2),
+        (issuance1, request1, None),
+        (issuance2, request2, Some(response2)),
     ])
 }
 
@@ -251,8 +340,8 @@ async fn generate_kat_generic_token_2() -> GenericTokenTestVector {
     let (issuance2, request2, response2) = generate_private_token::<NistP384>().await;
 
     batch_generated_tokens(vec![
-        (issuance1, request1, response1),
-        (issuance2, request2, response2),
+        (issuance1, request1, Some(response1)),
+        (issuance2, request2, Some(response2)),
     ])
 }
 
@@ -263,31 +352,27 @@ async fn generate_kat_generic_token_3() -> GenericTokenTestVector {
     let (issuance4, request4, response4) = generate_public_token().await;
 
     batch_generated_tokens(vec![
-        (issuance1, request1, response1),
-        (issuance2, request2, response2),
-        (issuance3, request3, response3),
-        (issuance4, request4, response4),
+        (issuance1, request1, Some(response1)),
+        (issuance2, request2, Some(response2)),
+        (issuance3, request3, Some(response3)),
+        (issuance4, request4, Some(response4)),
     ])
 }
 
 fn batch_generated_tokens(
-    batch: Vec<(Issuance, GenericTokenRequest, GenericTokenResponse)>,
+    batch: Vec<(Issuance, GenericTokenRequest, Option<GenericTokenResponse>)>,
 ) -> GenericTokenTestVector {
-    let issuances = batch.iter().map(|(i, _, _)| i.to_owned()).collect();
-    let requests = batch.iter().map(|(_, r, _)| r.clone()).collect();
-    let responses = batch
-        .iter()
-        .map(|(_, _, r)| OptionalTokenResponse {
-            token_response: Some(r.clone()),
-        })
-        .collect();
+    let mut issuances = Vec::with_capacity(batch.len());
+    let mut token_requests = Vec::with_capacity(batch.len());
+    let mut token_responses = Vec::with_capacity(batch.len());
+    for (issuance, token_request, token_response) in batch {
+        issuances.push(issuance);
+        token_requests.push(token_request);
+        token_responses.push(OptionalTokenResponse { token_response });
+    }
 
-    let batch_token_request = GenericBatchTokenRequest {
-        token_requests: requests,
-    };
-    let batch_token_response = GenericBatchTokenResponse {
-        token_responses: responses,
-    };
+    let batch_token_request = GenericBatchTokenRequest { token_requests };
+    let batch_token_response = GenericBatchTokenResponse { token_responses };
 
     GenericTokenTestVector {
         issuance: issuances,
@@ -308,7 +393,7 @@ async fn generate_private_token<CS: PrivateCipherSuite>()
         nonce: pv.nonce,
         blind: pv.blind,
         salt: None,
-        token: pv.token,
+        token: Some(pv.token),
     };
 
     match CS::token_type() {
@@ -368,7 +453,7 @@ async fn generate_public_token() -> (Issuance, GenericTokenRequest, GenericToken
         nonce: pv.nonce,
         blind: pv.blind,
         salt: Some(pv.salt),
-        token: pv.token,
+        token: Some(pv.token),
     };
 
     (
