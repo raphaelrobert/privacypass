@@ -304,6 +304,43 @@ async fn generic_tokens_partial_issuance() {
     assert!(response.token_responses[3].token_response.is_none());
 }
 
+/// When no token in a batch can be issued, the server rejects the batch
+/// with the error of the first failed token.
+#[tokio::test]
+async fn generic_tokens_no_token_issued() {
+    let client_key_store = private_memory_store::MemoryKeyStoreVoprf::<NistP384>::default();
+    let public_key = PrivateServer::new()
+        .create_keypair(&client_key_store)
+        .await
+        .unwrap();
+
+    let challenge = TokenChallenge::new(
+        TokenType::PrivateP384,
+        "example.com",
+        None,
+        &["example.com".to_string()],
+    );
+    let mut builder = GenericBatchTokenRequest::builder();
+    for _ in 0..2 {
+        let (token_request, token_state) =
+            private_tokens::TokenRequest::<NistP384>::new(public_key, &challenge).unwrap();
+        builder = builder.add_token_request(token_request.into(), token_state.into());
+    }
+    let (token_request, _token_states) = builder.build();
+
+    // The server key stores do not contain the key of the token requests.
+    let result = generic_tokens::server::Server::new()
+        .issue_token_responses(
+            &private_memory_store::MemoryKeyStoreVoprf::<NistP384>::default(),
+            &private_memory_store::MemoryKeyStoreVoprf::<Ristretto255>::default(),
+            &IssuerMemoryKeyStore::default(),
+            token_request,
+        )
+        .await;
+
+    assert_eq!(result, Err(IssueTokenResponseError::KeyIdNotFound));
+}
+
 #[tokio::test]
 async fn generic_tokens_batch_too_large() {
     let max_batch = 2;
@@ -352,4 +389,25 @@ async fn generic_tokens_batch_too_large() {
         ),
         "Expected BatchTooLarge error, got {result:?}"
     );
+}
+
+#[tokio::test]
+async fn generic_tokens_empty_batch() {
+    let private_p384_key_store = private_memory_store::MemoryKeyStoreVoprf::<NistP384>::default();
+    let private_ristretto255_key_store =
+        private_memory_store::MemoryKeyStoreVoprf::<Ristretto255>::default();
+    let issuer_key_store = IssuerMemoryKeyStore::default();
+
+    let (token_request, _token_states) = GenericBatchTokenRequest::builder().build();
+
+    let result = generic_tokens::server::Server::new()
+        .issue_token_responses(
+            &private_p384_key_store,
+            &private_ristretto255_key_store,
+            &issuer_key_store,
+            token_request,
+        )
+        .await;
+
+    assert_eq!(result, Err(IssueTokenResponseError::EmptyBatch));
 }
