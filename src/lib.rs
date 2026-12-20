@@ -17,17 +17,18 @@
 #![deny(missing_debug_implementations)]
 #![deny(unsafe_code)]
 
-#[cfg(not(any(feature = "p384", feature = "ristretto255", feature = "rsa")))]
-compile_error!("enable at least one token type feature: p384, ristretto255 or rsa");
+#[cfg(not(any(feature = "p384", feature = "public-tokens", feature = "ristretto255")))]
+compile_error!("enable at least one token type feature: p384, public-tokens or ristretto255");
 
 #[cfg(any(feature = "p384", feature = "ristretto255"))]
 pub mod amortized_tokens;
 pub mod auth;
 pub mod common;
+#[cfg(feature = "generic-tokens")]
 pub mod generic_tokens;
 #[cfg(any(feature = "p384", feature = "ristretto255"))]
 pub mod private_tokens;
-#[cfg(feature = "rsa")]
+#[cfg(feature = "public-tokens")]
 pub mod public_tokens;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;

@@ -28,7 +28,7 @@ pub enum GenericTokenResponse {
     #[tls_codec(discriminant = "TokenType::PrivateP384")]
     PrivateP384(Box<crate::private_tokens::TokenResponse<NistP384>>),
     /// Type Blind RSA (2048-bit), RFC 9578
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "public-tokens")]
     #[tls_codec(discriminant = "TokenType::Public")]
     Public(Box<crate::public_tokens::TokenResponse>),
     /// Type VOPRF(Ristretto255, SHA-512), RFC XXXX
@@ -108,7 +108,7 @@ impl GenericBatchTokenResponse {
                 let expected = match token_state {
                     #[cfg(feature = "p384")]
                     GenericTokenState::PrivateP384(_) => TokenType::PrivateP384,
-                    #[cfg(feature = "rsa")]
+                    #[cfg(feature = "public-tokens")]
                     GenericTokenState::Public(_) => TokenType::Public,
                     #[cfg(feature = "ristretto255")]
                     GenericTokenState::PrivateRistretto255(_) => TokenType::PrivateRistretto255,
@@ -116,7 +116,7 @@ impl GenericBatchTokenResponse {
                 let found = match &response {
                     #[cfg(feature = "p384")]
                     GenericTokenResponse::PrivateP384(_) => TokenType::PrivateP384,
-                    #[cfg(feature = "rsa")]
+                    #[cfg(feature = "public-tokens")]
                     GenericTokenResponse::Public(_) => TokenType::Public,
                     #[cfg(feature = "ristretto255")]
                     GenericTokenResponse::PrivateRistretto255(_) => TokenType::PrivateRistretto255,
@@ -133,7 +133,7 @@ impl GenericBatchTokenResponse {
                     ) => response
                         .issue_token(state)
                         .map(GenericToken::from_private_p384)?,
-                    #[cfg(feature = "rsa")]
+                    #[cfg(feature = "public-tokens")]
                     (GenericTokenResponse::Public(response), GenericTokenState::Public(state)) => {
                         response.issue_token(state).map(GenericToken::from_public)?
                     }

@@ -16,7 +16,7 @@ pub enum GenericTokenState {
     #[cfg(feature = "p384")]
     PrivateP384(Box<crate::private_tokens::TokenState<NistP384>>),
     /// Public token state
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "public-tokens")]
     Public(Box<crate::public_tokens::TokenState>),
     /// Private ristretto255 token state
     #[cfg(feature = "ristretto255")]
@@ -37,7 +37,7 @@ impl From<crate::private_tokens::TokenState<Ristretto255>> for GenericTokenState
     }
 }
 
-#[cfg(feature = "rsa")]
+#[cfg(feature = "public-tokens")]
 impl From<crate::public_tokens::TokenState> for GenericTokenState {
     fn from(state: crate::public_tokens::TokenState) -> Self {
         GenericTokenState::Public(Box::new(state))
@@ -105,7 +105,7 @@ pub enum GenericTokenRequest {
     #[cfg(feature = "p384")]
     PrivateP384(Box<crate::private_tokens::TokenRequest<NistP384>>),
     /// Type Blind RSA (2048-bit), RFC 9578
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "public-tokens")]
     Public(Box<crate::public_tokens::TokenRequest>),
     /// Type VOPRF(Ristretto255, SHA-512), RFC XXXX
     #[cfg(feature = "ristretto255")]
@@ -119,7 +119,7 @@ impl From<crate::private_tokens::TokenRequest<NistP384>> for GenericTokenRequest
     }
 }
 
-#[cfg(feature = "rsa")]
+#[cfg(feature = "public-tokens")]
 impl From<crate::public_tokens::TokenRequest> for GenericTokenRequest {
     fn from(token_request: crate::public_tokens::TokenRequest) -> Self {
         GenericTokenRequest::Public(Box::new(token_request))
@@ -167,7 +167,7 @@ impl Size for GenericTokenRequest {
         match self {
             #[cfg(feature = "p384")]
             GenericTokenRequest::PrivateP384(token_request) => token_request.tls_serialized_len(),
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "public-tokens")]
             GenericTokenRequest::Public(token_request) => token_request.tls_serialized_len(),
             #[cfg(feature = "ristretto255")]
             GenericTokenRequest::PrivateRistretto255(token_request) => {
@@ -182,7 +182,7 @@ impl Serialize for GenericTokenRequest {
         match self {
             #[cfg(feature = "p384")]
             GenericTokenRequest::PrivateP384(token_request) => token_request.tls_serialize(writer),
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "public-tokens")]
             GenericTokenRequest::Public(token_request) => token_request.tls_serialize(writer),
             #[cfg(feature = "ristretto255")]
             GenericTokenRequest::PrivateRistretto255(token_request) => {
@@ -208,7 +208,7 @@ impl Deserialize for GenericTokenRequest {
                     crate::private_tokens::TokenRequest::tls_deserialize(&mut all_bytes)?;
                 Ok(GenericTokenRequest::PrivateP384(Box::new(token_request)))
             }
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "public-tokens")]
             TokenType::Public => {
                 let token_request =
                     crate::public_tokens::TokenRequest::tls_deserialize(&mut all_bytes)?;

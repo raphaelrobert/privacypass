@@ -41,7 +41,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack@0.6.46
-      - run: cargo hack clippy --feature-powerset --at-least-one-of rsa,p384,ristretto255 --clean-per-run --no-dev-deps -- -D warnings
+      - run: cargo hack clippy --feature-powerset --at-least-one-of p384,public-tokens,ristretto255 --clean-per-run --no-dev-deps -- -D warnings
 
   test:
     runs-on: ubuntu-latest

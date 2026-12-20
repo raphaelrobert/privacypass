@@ -6,7 +6,7 @@ use p384::NistP384;
 #[cfg(feature = "ristretto255")]
 use voprf::Ristretto255;
 
-#[cfg(feature = "rsa")]
+#[cfg(feature = "public-tokens")]
 use crate::public_tokens::server::{IssuerKeyStore, IssuerServer};
 use crate::{DEFAULT_MAX_BATCH_SIZE, common::errors::IssueTokenResponseError};
 #[cfg(any(feature = "p384", feature = "ristretto255"))]
@@ -56,12 +56,12 @@ impl Server {
     pub async fn issue_token_responses<
         #[cfg(feature = "p384")] P384KS: PrivateKeyStore<CS = NistP384>,
         #[cfg(feature = "ristretto255")] R255KS: PrivateKeyStore<CS = Ristretto255>,
-        #[cfg(feature = "rsa")] IKS: IssuerKeyStore,
+        #[cfg(feature = "public-tokens")] IKS: IssuerKeyStore,
     >(
         &self,
         #[cfg(feature = "p384")] private_p384_key_store: &P384KS,
         #[cfg(feature = "ristretto255")] private_ristretto255_key_store: &R255KS,
-        #[cfg(feature = "rsa")] issuer_key_store: &IKS,
+        #[cfg(feature = "public-tokens")] issuer_key_store: &IKS,
         token_request: GenericBatchTokenRequest,
     ) -> Result<GenericBatchTokenResponse, IssueTokenResponseError> {
         let batch_size = token_request.token_requests.len();
@@ -79,7 +79,7 @@ impl Server {
                     .issue_token_response(private_p384_key_store, *token_request)
                     .await
                     .map(|r| super::GenericTokenResponse::PrivateP384(Box::new(r))),
-                #[cfg(feature = "rsa")]
+                #[cfg(feature = "public-tokens")]
                 super::GenericTokenRequest::Public(token_request) => IssuerServer::new()
                     .issue_token_response(issuer_key_store, *token_request)
                     .await

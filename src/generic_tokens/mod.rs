@@ -21,7 +21,7 @@ pub enum GenericToken {
     #[cfg(feature = "p384")]
     PrivateP384(Box<crate::private_tokens::PrivateToken<NistP384>>),
     /// Public token
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "public-tokens")]
     Public(Box<crate::public_tokens::PublicToken>),
     /// Private ristretto255 token
     #[cfg(feature = "ristretto255")]
@@ -34,7 +34,7 @@ impl GenericToken {
         match self {
             #[cfg(feature = "p384")]
             GenericToken::PrivateP384(_) => TokenType::PrivateP384,
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "public-tokens")]
             GenericToken::Public(_) => TokenType::Public,
             #[cfg(feature = "ristretto255")]
             GenericToken::PrivateRistretto255(_) => TokenType::PrivateRistretto255,
@@ -46,7 +46,7 @@ impl GenericToken {
         match self {
             #[cfg(feature = "p384")]
             GenericToken::PrivateP384(token) => token.challenge_digest(),
-            #[cfg(feature = "rsa")]
+            #[cfg(feature = "public-tokens")]
             GenericToken::Public(token) => token.challenge_digest(),
             #[cfg(feature = "ristretto255")]
             GenericToken::PrivateRistretto255(token) => token.challenge_digest(),
@@ -59,7 +59,7 @@ impl GenericToken {
     pub(crate) fn from_private_p384(tok: crate::private_tokens::PrivateToken<NistP384>) -> Self {
         GenericToken::PrivateP384(Box::new(tok))
     }
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "public-tokens")]
     pub(crate) fn from_public(tok: crate::public_tokens::PublicToken) -> Self {
         GenericToken::Public(Box::new(tok))
     }
