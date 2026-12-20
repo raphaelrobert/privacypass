@@ -1,18 +1,10 @@
 [graph]
 all-features = true
 
-[advisories]
-ignore = [
-    # Marvin Attack (RSA timing side-channel). No fix available upstream;
-    # transitive via blind-rsa-signatures -> rsa 0.10.0-rc.15.
-    { id = "RUSTSEC-2023-0071", reason = "no fixed version available; tracked upstream at RustCrypto/RSA#19" },
-]
-
 [licenses]
 allow = [
     "MIT",
     "Apache-2.0",
-    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
@@ -21,6 +13,11 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
+skip = [
+    # curve25519-dalek-derive, derive-new, derive_more-impl, tls_codec_derive and
+    # zerocopy-derive have no release on syn 3.
+    { crate = "syn:^2", reason = "proc macro dependencies have no release on syn 3" },
+]
 
 [sources]
 unknown-registry = "deny"
