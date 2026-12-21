@@ -7,8 +7,8 @@
 //! The library implements both the server side and the client side components
 //! for the following token types:
 //!
-//!  - Privately Verfifiable Tokens
-//!  - Publicly Verfifiable Tokens
+//!  - Privately Verifiable Tokens
+//!  - Publicly Verifiable Tokens with 2048-bit and 4096-bit RSA keys
 //!  - Amortized Tokens
 //!  - Generic Tokens
 
@@ -39,10 +39,15 @@ pub use voprf::{Group, VoprfServer};
 pub enum TokenType {
     /// Private p384 token
     PrivateP384 = 1,
-    /// Public token
-    Public = 2,
+    /// Public token with a 2048-bit RSA modulus as specified in
+    /// [RFC 9578](https://www.rfc-editor.org/rfc/rfc9578.html#section-6).
+    PublicRsa2048 = 2,
     /// Private ristretto255 token
     PrivateRistretto255 = 5,
+    /// Public token with a 4096-bit RSA modulus as specified in
+    /// [draft-meunier-privacypass-blindrsa-4096](https://www.ietf.org/archive/id/draft-meunier-privacypass-blindrsa-4096-00.html).
+    /// The draft suggests 0x0006 and IANA has not assigned a value yet.
+    PublicRsa4096 = 6,
     /// Publicly verifiable token with public metadata
     PublicMetadata = 0xDA7A,
 }

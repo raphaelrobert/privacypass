@@ -3,12 +3,15 @@ use p384::NistP384;
 use privacypass::{
     TokenType,
     auth::authenticate::TokenChallenge,
-    common::errors::IssueTokenResponseError,
-    generic_tokens::{self, GenericBatchTokenRequest, GenericToken},
+    common::errors::{IssueTokenError, IssueTokenResponseError},
+    generic_tokens::{
+        self, GenericBatchTokenRequest, GenericBatchTokenResponse, GenericToken,
+        GenericTokenResponse, OptionalTokenResponse, server::GenericKeyStores,
+    },
     private_tokens::{self, server::Server as PrivateServer},
     public_tokens::{
-        self,
-        server::{IssuerServer, OriginKeyStore, OriginServer},
+        self, BlindRsa2048, BlindRsa4096, public_key_to_truncated_token_key_id,
+        server::{IssuerKeyStore, IssuerServer, OriginKeyStore, OriginServer},
     },
     test_utils::{
         nonce_store::MemoryNonceStore,
@@ -16,7 +19,12 @@ use privacypass::{
         public_memory_store::{IssuerMemoryKeyStore, OriginMemoryKeyStore},
     },
 };
+use tls_codec::{Deserialize as _, Serialize as _};
 use voprf::Ristretto255;
+
+mod common;
+
+use common::{challenge, draft_rsa4096_key_pair};
 
 #[tokio::test]
 async fn generic_tokens_cycle() {
@@ -54,8 +62,8 @@ async fn generic_tokens_cycle() {
     let public_nonce_store = MemoryNonceStore::default();
 
     // Server: Create servers for issuer and origin
-    let issuer_server = IssuerServer::new();
-    let origin_server = OriginServer::new();
+    let issuer_server = IssuerServer::<BlindRsa2048>::new();
+    let origin_server = OriginServer::<BlindRsa2048>::new();
 
     // Issuer server: Create a new keypair
     let public_token_public_key = issuer_server
@@ -93,7 +101,7 @@ async fn generic_tokens_cycle() {
     );
 
     let public_challenge = TokenChallenge::new(
-        TokenType::Public,
+        TokenType::PublicRsa2048,
         "example.com",
         None,
         &["example.com".to_string()],
@@ -112,7 +120,7 @@ async fn generic_tokens_cycle() {
         builder = builder.add_token_request(token_request.into(), token_state.into());
 
         // Public token
-        let (token_request, token_state) = public_tokens::TokenRequest::new(
+        let (token_request, token_state) = public_tokens::TokenRequest::<BlindRsa2048>::new(
             rng,
             public_token_public_key.clone(),
             &public_challenge,
@@ -134,9 +142,12 @@ async fn generic_tokens_cycle() {
     // Server: Issue a TokenResponse
     let token_response = server
         .issue_token_responses(
-            &private_p384_key_store,
-            &private_ristretto255_key_store,
-            &issuer_key_store,
+            &GenericKeyStores {
+                private_p384: &private_p384_key_store,
+                private_ristretto255: &private_ristretto255_key_store,
+                public_rsa2048: &issuer_key_store,
+                public_rsa4096: &IssuerMemoryKeyStore::default(),
+            },
             token_request,
         )
         .await
@@ -154,7 +165,7 @@ async fn generic_tokens_cycle() {
                 &private_p384_challenge.digest().unwrap()
             );
         } else if i % 3 == 1 {
-            assert_eq!(public_challenge.token_type(), TokenType::Public);
+            assert_eq!(public_challenge.token_type(), TokenType::PublicRsa2048);
             assert_eq!(
                 token.challenge_digest(),
                 &public_challenge.digest().unwrap()
@@ -186,7 +197,7 @@ async fn generic_tokens_cycle() {
                         .is_ok()
                 );
             }
-            GenericToken::Public(token) => {
+            GenericToken::PublicRsa2048(token) => {
                 assert!(
                     origin_server
                         .redeem_token(&origin_key_store, &public_nonce_store, *token.clone())
@@ -206,6 +217,7 @@ async fn generic_tokens_cycle() {
                         .is_ok()
                 );
             }
+            GenericToken::PublicRsa4096(_) => unreachable!("The batch has no 0x0006 requests"),
         }
     }
 }
@@ -285,9 +297,12 @@ async fn generic_tokens_partial_issuance() {
     let server = generic_tokens::server::Server::new();
     let response = server
         .issue_token_responses(
-            &private_p384_key_store,
-            &empty_ristretto_key_store,
-            &issuer_key_store,
+            &GenericKeyStores {
+                private_p384: &private_p384_key_store,
+                private_ristretto255: &empty_ristretto_key_store,
+                public_rsa2048: &issuer_key_store,
+                public_rsa4096: &IssuerMemoryKeyStore::default(),
+            },
             token_request,
         )
         .await
@@ -331,9 +346,13 @@ async fn generic_tokens_no_token_issued() {
     // The server key stores do not contain the key of the token requests.
     let result = generic_tokens::server::Server::new()
         .issue_token_responses(
-            &private_memory_store::MemoryKeyStoreVoprf::<NistP384>::default(),
-            &private_memory_store::MemoryKeyStoreVoprf::<Ristretto255>::default(),
-            &IssuerMemoryKeyStore::default(),
+            &GenericKeyStores {
+                private_p384: &private_memory_store::MemoryKeyStoreVoprf::<NistP384>::default(),
+                private_ristretto255:
+                    &private_memory_store::MemoryKeyStoreVoprf::<Ristretto255>::default(),
+                public_rsa2048: &IssuerMemoryKeyStore::default(),
+                public_rsa4096: &IssuerMemoryKeyStore::default(),
+            },
             token_request,
         )
         .await;
@@ -375,9 +394,12 @@ async fn generic_tokens_batch_too_large() {
     let server = generic_tokens::server::Server::with_max_batch_size(max_batch);
     let result = server
         .issue_token_responses(
-            &private_p384_key_store,
-            &private_ristretto255_key_store,
-            &issuer_key_store,
+            &GenericKeyStores {
+                private_p384: &private_p384_key_store,
+                private_ristretto255: &private_ristretto255_key_store,
+                public_rsa2048: &issuer_key_store,
+                public_rsa4096: &IssuerMemoryKeyStore::default(),
+            },
             token_request,
         )
         .await;
@@ -392,6 +414,162 @@ async fn generic_tokens_batch_too_large() {
 }
 
 #[tokio::test]
+async fn generic_tokens_rsa4096() {
+    let rng = &mut rng();
+
+    // Server: Load the issuer key of the draft-meunier-privacypass-blindrsa-4096
+    // test vectors.
+    let key_pair = draft_rsa4096_key_pair();
+    let public_key = key_pair.pk.clone();
+    let truncated_token_key_id = public_key_to_truncated_token_key_id(&public_key).unwrap();
+
+    let private_p384_key_store = private_memory_store::MemoryKeyStoreVoprf::<NistP384>::default();
+    let private_ristretto255_key_store =
+        private_memory_store::MemoryKeyStoreVoprf::<Ristretto255>::default();
+    let issuer_key_store = IssuerMemoryKeyStore::default();
+    let rsa4096_issuer_key_store = IssuerMemoryKeyStore::default();
+    rsa4096_issuer_key_store
+        .insert(truncated_token_key_id, key_pair)
+        .await;
+    let origin_key_store = OriginMemoryKeyStore::default();
+    origin_key_store
+        .insert(truncated_token_key_id, public_key.clone())
+        .await;
+    let nonce_store = MemoryNonceStore::default();
+
+    let private_p384_server = PrivateServer::new();
+    let private_p384_public_key = private_p384_server
+        .create_keypair(&private_p384_key_store)
+        .await
+        .unwrap();
+
+    let rsa4096_challenge = challenge(TokenType::PublicRsa4096);
+    let p384_challenge = challenge(TokenType::PrivateP384);
+
+    // Client: Batch a 4096-bit public token request with a private one
+    let (rsa4096_request, rsa4096_state) =
+        public_tokens::TokenRequest::<BlindRsa4096>::new(rng, public_key, &rsa4096_challenge)
+            .unwrap();
+    let (p384_request, p384_state) =
+        private_tokens::TokenRequest::<NistP384>::new(private_p384_public_key, &p384_challenge)
+            .unwrap();
+    let (token_request, token_states) = GenericBatchTokenRequest::builder()
+        .add_token_request(rsa4096_request.into(), rsa4096_state.into())
+        .add_token_request(p384_request.into(), p384_state.into())
+        .build();
+
+    // The batch decodes from its wire encoding
+    let encoded_request = token_request.tls_serialize_detached().unwrap();
+    let token_request = GenericBatchTokenRequest::try_from_bytes(&encoded_request).unwrap();
+
+    // Server: Issue the token responses
+    let token_response = generic_tokens::server::Server::new()
+        .issue_token_responses(
+            &GenericKeyStores {
+                private_p384: &private_p384_key_store,
+                private_ristretto255: &private_ristretto255_key_store,
+                public_rsa2048: &issuer_key_store,
+                public_rsa4096: &rsa4096_issuer_key_store,
+            },
+            token_request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(token_response.issued_count(), 2);
+
+    // The response decodes from its wire encoding
+    let encoded_response = token_response.tls_serialize_detached().unwrap();
+    let token_response = GenericBatchTokenResponse::try_from_bytes(&encoded_response).unwrap();
+
+    // Client: Turn the responses into tokens
+    let tokens = token_response.issue_tokens(&token_states).unwrap();
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens[0].token_type(), TokenType::PublicRsa4096);
+    assert_eq!(tokens[1].token_type(), TokenType::PrivateP384);
+
+    // Origin: Redeem the 4096-bit token
+    let GenericToken::PublicRsa4096(token) = &tokens[0] else {
+        panic!(
+            "Expected a 0x0006 token, found {:?}",
+            tokens[0].token_type()
+        );
+    };
+    OriginServer::<BlindRsa4096>::new()
+        .redeem_token(&origin_key_store, &nonce_store, *token.clone())
+        .await
+        .unwrap();
+}
+
+/// A 0x0002 request does not use keys from the 4096-bit key store.
+#[tokio::test]
+async fn generic_tokens_keep_key_stores_per_token_type() {
+    let rng = &mut rng();
+    let issuer_key_store = IssuerMemoryKeyStore::default();
+    let public_key = IssuerServer::<BlindRsa2048>::new()
+        .create_keypair(rng, &issuer_key_store)
+        .await
+        .unwrap();
+
+    let (token_request, token_state) = public_tokens::TokenRequest::<BlindRsa2048>::new(
+        rng,
+        public_key,
+        &challenge(TokenType::PublicRsa2048),
+    )
+    .unwrap();
+    let (token_request, _token_states) = GenericBatchTokenRequest::builder()
+        .add_token_request(token_request.into(), token_state.into())
+        .build();
+
+    // The 2048-bit key sits in the 4096-bit store only.
+    let result = generic_tokens::server::Server::new()
+        .issue_token_responses(
+            &GenericKeyStores {
+                private_p384: &private_memory_store::MemoryKeyStoreVoprf::<NistP384>::default(),
+                private_ristretto255:
+                    &private_memory_store::MemoryKeyStoreVoprf::<Ristretto255>::default(),
+                public_rsa2048: &IssuerMemoryKeyStore::default(),
+                public_rsa4096: &issuer_key_store,
+            },
+            token_request,
+        )
+        .await;
+    assert_eq!(result, Err(IssueTokenResponseError::KeyIdNotFound));
+}
+
+/// A response turns into a token only with a state of the same token type.
+#[test]
+fn issue_tokens_rejects_response_of_other_token_type() {
+    let rng = &mut rng();
+    let (rsa4096_request, rsa4096_state) = public_tokens::TokenRequest::<BlindRsa4096>::new(
+        rng,
+        draft_rsa4096_key_pair().pk,
+        &challenge(TokenType::PublicRsa4096),
+    )
+    .unwrap();
+    let (_token_request, token_states) = GenericBatchTokenRequest::builder()
+        .add_token_request(rsa4096_request.into(), rsa4096_state.into())
+        .build();
+
+    let rsa2048_response =
+        public_tokens::TokenResponse::<BlindRsa2048>::tls_deserialize_exact([0u8; 256]).unwrap();
+    let token_response = GenericBatchTokenResponse {
+        token_responses: vec![OptionalTokenResponse {
+            token_response: Some(GenericTokenResponse::PublicRsa2048(Box::new(
+                rsa2048_response,
+            ))),
+        }],
+    };
+
+    assert_eq!(
+        token_response.issue_tokens(&token_states).unwrap_err(),
+        IssueTokenError::UnexpectedTokenResponseType {
+            expected: TokenType::PublicRsa4096,
+            found: TokenType::PublicRsa2048,
+        }
+    );
+}
+
+#[tokio::test]
 async fn generic_tokens_empty_batch() {
     let private_p384_key_store = private_memory_store::MemoryKeyStoreVoprf::<NistP384>::default();
     let private_ristretto255_key_store =
@@ -402,9 +580,12 @@ async fn generic_tokens_empty_batch() {
 
     let result = generic_tokens::server::Server::new()
         .issue_token_responses(
-            &private_p384_key_store,
-            &private_ristretto255_key_store,
-            &issuer_key_store,
+            &GenericKeyStores {
+                private_p384: &private_p384_key_store,
+                private_ristretto255: &private_ristretto255_key_store,
+                public_rsa2048: &issuer_key_store,
+                public_rsa4096: &IssuerMemoryKeyStore::default(),
+            },
             token_request,
         )
         .await;

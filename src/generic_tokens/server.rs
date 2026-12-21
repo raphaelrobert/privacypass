@@ -8,11 +8,27 @@ use crate::{
     DEFAULT_MAX_BATCH_SIZE,
     common::{errors::IssueTokenResponseError, store::PrivateKeyStore},
     private_tokens::server::Server as PrivateServer,
-    public_tokens::server::{IssuerKeyStore, IssuerServer},
+    public_tokens::{
+        BlindRsa2048, BlindRsa4096,
+        server::{IssuerKeyStore, IssuerServer},
+    },
 };
 
 use super::GenericBatchTokenRequest;
 use super::GenericBatchTokenResponse;
+
+/// Key stores of the generic server, one for each token type.
+#[derive(Debug)]
+pub struct GenericKeyStores<'a, P384KS, R255KS, IKS, IKS4096> {
+    /// Key store for VOPRF(P-384, SHA-384) tokens.
+    pub private_p384: &'a P384KS,
+    /// Key store for VOPRF(ristretto255, SHA-512) tokens.
+    pub private_ristretto255: &'a R255KS,
+    /// Key store for Blind RSA (2048-bit) tokens.
+    pub public_rsa2048: &'a IKS,
+    /// Key store for Blind RSA (4096-bit) tokens.
+    pub public_rsa4096: &'a IKS4096,
+}
 
 /// Server side implementation of Generic Tokens.
 #[derive(Debug)]
@@ -36,7 +52,12 @@ impl Server {
     }
 
     /// Creates a new server with a custom maximum batch size. The default is
-    /// [`DEFAULT_MAX_BATCH_SIZE`](crate::DEFAULT_MAX_BATCH_SIZE).
+    /// [`DEFAULT_MAX_BATCH_SIZE`].
+    ///
+    /// The limit counts token requests. It does not weight them by token
+    /// type. A 4096-bit RSA signature (token type 0x0006) costs the issuer
+    /// several times as much as a 2048-bit one (token type 0x0002). Issuers
+    /// that accept 0x0006 requests may want a lower limit.
     #[must_use]
     pub const fn with_max_batch_size(max_batch_size: usize) -> Self {
         Self { max_batch_size }
@@ -60,11 +81,10 @@ impl Server {
         P384KS: PrivateKeyStore<CS = NistP384>,
         R255KS: PrivateKeyStore<CS = Ristretto255>,
         IKS: IssuerKeyStore,
+        IKS4096: IssuerKeyStore,
     >(
         &self,
-        private_p384_key_store: &P384KS,
-        private_ristretto255_key_store: &R255KS,
-        issuer_key_store: &IKS,
+        key_stores: &GenericKeyStores<'_, P384KS, R255KS, IKS, IKS4096>,
         token_request: GenericBatchTokenRequest,
     ) -> Result<GenericBatchTokenResponse, IssueTokenResponseError> {
         let batch_size = token_request.token_requests.len();
@@ -80,13 +100,7 @@ impl Server {
         let mut token_responses = Vec::with_capacity(batch_size);
         let mut first_error = None;
         for (index, request) in token_request.token_requests.into_iter().enumerate() {
-            let result = issue_token_response(
-                private_p384_key_store,
-                private_ristretto255_key_store,
-                issuer_key_store,
-                request,
-            )
-            .await;
+            let result = issue_token_response(key_stores, request).await;
             let token_response = match result {
                 Ok(response) => Some(response),
                 Err(error) => {
@@ -112,24 +126,31 @@ async fn issue_token_response<
     P384KS: PrivateKeyStore<CS = NistP384>,
     R255KS: PrivateKeyStore<CS = Ristretto255>,
     IKS: IssuerKeyStore,
+    IKS4096: IssuerKeyStore,
 >(
-    private_p384_key_store: &P384KS,
-    private_ristretto255_key_store: &R255KS,
-    issuer_key_store: &IKS,
+    key_stores: &GenericKeyStores<'_, P384KS, R255KS, IKS, IKS4096>,
     token_request: super::GenericTokenRequest,
 ) -> Result<super::GenericTokenResponse, IssueTokenResponseError> {
     match token_request {
         super::GenericTokenRequest::PrivateP384(token_request) => PrivateServer::new()
-            .issue_token_response(private_p384_key_store, *token_request)
+            .issue_token_response(key_stores.private_p384, *token_request)
             .await
             .map(|r| super::GenericTokenResponse::PrivateP384(Box::new(r))),
-        super::GenericTokenRequest::Public(token_request) => IssuerServer::new()
-            .issue_token_response(issuer_key_store, *token_request)
-            .await
-            .map(|r| super::GenericTokenResponse::Public(Box::new(r))),
+        super::GenericTokenRequest::PublicRsa2048(token_request) => {
+            IssuerServer::<BlindRsa2048>::new()
+                .issue_token_response(key_stores.public_rsa2048, *token_request)
+                .await
+                .map(|r| super::GenericTokenResponse::PublicRsa2048(Box::new(r)))
+        }
         super::GenericTokenRequest::PrivateRistretto255(token_request) => PrivateServer::new()
-            .issue_token_response(private_ristretto255_key_store, *token_request)
+            .issue_token_response(key_stores.private_ristretto255, *token_request)
             .await
             .map(|r| super::GenericTokenResponse::PrivateRistretto255(Box::new(r))),
+        super::GenericTokenRequest::PublicRsa4096(token_request) => {
+            IssuerServer::<BlindRsa4096>::new()
+                .issue_token_response(key_stores.public_rsa4096, *token_request)
+                .await
+                .map(|r| super::GenericTokenResponse::PublicRsa4096(Box::new(r)))
+        }
     }
 }

@@ -7,6 +7,7 @@ use voprf::Ristretto255;
 use crate::{
     TokenType,
     common::errors::{IssueTokenError, SerializationError},
+    public_tokens::{BlindRsa2048, BlindRsa4096},
 };
 
 use super::{GenericToken, GenericTokenState, TokenStates};
@@ -25,11 +26,25 @@ pub enum GenericTokenResponse {
     #[tls_codec(discriminant = "TokenType::PrivateP384")]
     PrivateP384(Box<crate::private_tokens::TokenResponse<NistP384>>),
     /// Type Blind RSA (2048-bit), RFC 9578
-    #[tls_codec(discriminant = "TokenType::Public")]
-    Public(Box<crate::public_tokens::TokenResponse>),
+    #[tls_codec(discriminant = "TokenType::PublicRsa2048")]
+    PublicRsa2048(Box<crate::public_tokens::TokenResponse<BlindRsa2048>>),
     /// Type VOPRF(Ristretto255, SHA-512), RFC XXXX
     #[tls_codec(discriminant = "TokenType::PrivateRistretto255")]
     PrivateRistretto255(Box<crate::private_tokens::TokenResponse<Ristretto255>>),
+    /// Type Blind RSA (4096-bit), draft-meunier-privacypass-blindrsa-4096
+    #[tls_codec(discriminant = "TokenType::PublicRsa4096")]
+    PublicRsa4096(Box<crate::public_tokens::TokenResponse<BlindRsa4096>>),
+}
+
+impl GenericTokenResponse {
+    fn token_type(&self) -> TokenType {
+        match self {
+            GenericTokenResponse::PrivateP384(_) => TokenType::PrivateP384,
+            GenericTokenResponse::PublicRsa2048(_) => TokenType::PublicRsa2048,
+            GenericTokenResponse::PrivateRistretto255(_) => TokenType::PrivateRistretto255,
+            GenericTokenResponse::PublicRsa4096(_) => TokenType::PublicRsa4096,
+        }
+    }
 }
 
 /// Token response as specified in the spec:
@@ -100,47 +115,58 @@ impl GenericBatchTokenResponse {
             .zip(token_states.token_states.iter())
         {
             if let Some(response) = token_response {
-                let expected = match token_state {
-                    GenericTokenState::PrivateP384(_) => TokenType::PrivateP384,
-                    GenericTokenState::Public(_) => TokenType::Public,
-                    GenericTokenState::PrivateRistretto255(_) => TokenType::PrivateRistretto255,
-                };
-                let found = match &response {
-                    GenericTokenResponse::PrivateP384(_) => TokenType::PrivateP384,
-                    GenericTokenResponse::Public(_) => TokenType::Public,
-                    GenericTokenResponse::PrivateRistretto255(_) => TokenType::PrivateRistretto255,
-                };
-                if expected != found {
-                    return Err(IssueTokenError::UnexpectedTokenResponseType { expected, found });
-                }
-
-                let token = match (response, token_state) {
-                    (
-                        GenericTokenResponse::PrivateP384(response),
-                        GenericTokenState::PrivateP384(state),
-                    ) => response
-                        .issue_token(state)
-                        .map(GenericToken::from_private_p384)?,
-                    (GenericTokenResponse::Public(response), GenericTokenState::Public(state)) => {
-                        response.issue_token(state).map(GenericToken::from_public)?
-                    }
-                    (
-                        GenericTokenResponse::PrivateRistretto255(response),
-                        GenericTokenState::PrivateRistretto255(state),
-                    ) => response
-                        .issue_token(state)
-                        .map(GenericToken::from_private_ristretto)?,
-                    _ => {
-                        return Err(IssueTokenError::UnexpectedTokenResponseType {
-                            expected,
-                            found,
-                        });
-                    }
-                };
-                tokens.push(token);
+                tokens.push(issue_token(response, token_state)?);
             }
         }
 
         Ok(tokens)
+    }
+}
+
+/// Turns one response into a token with the state of the same token type.
+///
+/// We match on the response and destructure the state with `let ... else`.
+/// The compiler then flags a new response variant that has no arm here.
+fn issue_token(
+    response: GenericTokenResponse,
+    token_state: &GenericTokenState,
+) -> Result<GenericToken, IssueTokenError> {
+    let mismatch = IssueTokenError::UnexpectedTokenResponseType {
+        expected: token_state.token_type(),
+        found: response.token_type(),
+    };
+    match response {
+        GenericTokenResponse::PrivateP384(response) => {
+            let GenericTokenState::PrivateP384(state) = token_state else {
+                return Err(mismatch);
+            };
+            response
+                .issue_token(state)
+                .map(GenericToken::from_private_p384)
+        }
+        GenericTokenResponse::PublicRsa2048(response) => {
+            let GenericTokenState::PublicRsa2048(state) = token_state else {
+                return Err(mismatch);
+            };
+            response
+                .issue_token(state)
+                .map(GenericToken::from_public_rsa2048)
+        }
+        GenericTokenResponse::PrivateRistretto255(response) => {
+            let GenericTokenState::PrivateRistretto255(state) = token_state else {
+                return Err(mismatch);
+            };
+            response
+                .issue_token(state)
+                .map(GenericToken::from_private_ristretto)
+        }
+        GenericTokenResponse::PublicRsa4096(response) => {
+            let GenericTokenState::PublicRsa4096(state) = token_state else {
+                return Err(mismatch);
+            };
+            response
+                .issue_token(state)
+                .map(GenericToken::from_public_rsa4096)
+        }
     }
 }

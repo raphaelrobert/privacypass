@@ -14,7 +14,7 @@ use privacypass::{
         GenericTokenResponse, OptionalTokenResponse,
     },
     private_tokens,
-    public_tokens::{self},
+    public_tokens::{self, BlindRsa2048},
     test_utils::private_memory_store::MemoryKeyStoreVoprf,
 };
 
@@ -186,15 +186,15 @@ async fn evaluate_issued_token(
             };
             evaluate_private_token(issuance, &token_request, &token_response, token).await;
         }
-        GenericTokenRequest::Public(token_request) => {
-            let GenericTokenResponse::Public(token_response) = generic_token_response else {
+        GenericTokenRequest::PublicRsa2048(token_request) => {
+            let GenericTokenResponse::PublicRsa2048(token_response) = generic_token_response else {
                 unreachable!("Expected a PublicTokenResponse");
             };
             let token_response = token_response.tls_serialize_detached().unwrap();
             let public_token_test_vector =
                 public_token_test_vector(issuance, &token_request, token_response, token);
 
-            kat_public::evaluate_vector(public_token_test_vector).await;
+            kat_public::evaluate_vector::<BlindRsa2048>(public_token_test_vector).await;
         }
         GenericTokenRequest::PrivateRistretto255(token_request) => {
             let GenericTokenResponse::PrivateRistretto255(token_response) = generic_token_response
@@ -202,6 +202,9 @@ async fn evaluate_issued_token(
                 unreachable!("Expected a PrivateTokenResponse");
             };
             evaluate_private_token(issuance, &token_request, &token_response, token).await;
+        }
+        GenericTokenRequest::PublicRsa4096(_) => {
+            unreachable!("The generic test vectors contain no 0x0006 tokens")
         }
     }
 }
@@ -228,13 +231,16 @@ async fn evaluate_withheld_token(issuance: Issuance, generic_token_request: Gene
         GenericTokenRequest::PrivateP384(token_request) => {
             evaluate_withheld_private_token(issuance, &token_request).await;
         }
-        GenericTokenRequest::Public(token_request) => {
+        GenericTokenRequest::PublicRsa2048(token_request) => {
             let public_token_test_vector =
                 public_token_test_vector(issuance, &token_request, Vec::new(), Vec::new());
-            kat_public::evaluate_token_request(&public_token_test_vector);
+            kat_public::evaluate_token_request::<BlindRsa2048>(&public_token_test_vector);
         }
         GenericTokenRequest::PrivateRistretto255(token_request) => {
             evaluate_withheld_private_token(issuance, &token_request).await;
+        }
+        GenericTokenRequest::PublicRsa4096(_) => {
+            unreachable!("The generic test vectors contain no 0x0006 tokens")
         }
     }
 }
@@ -273,7 +279,7 @@ fn private_token_test_vector<CS: PrivateCipherSuite>(
 
 fn public_token_test_vector(
     issuance: Issuance,
-    token_request: &public_tokens::TokenRequest,
+    token_request: &public_tokens::TokenRequest<BlindRsa2048>,
     token_response: Vec<u8>,
     token: Vec<u8>,
 ) -> kat_public::PublicTokenTestVector {
@@ -430,13 +436,17 @@ async fn generate_private_token<CS: PrivateCipherSuite>()
 async fn generate_public_token() -> (Issuance, GenericTokenRequest, GenericTokenResponse) {
     let pv = generate_kat_public_token().await;
 
-    let token_request =
-        public_tokens::TokenRequest::tls_deserialize(&mut pv.token_request.as_slice()).unwrap();
-    let token_response =
-        public_tokens::TokenResponse::tls_deserialize(&mut pv.token_response.as_slice()).unwrap();
+    let token_request = public_tokens::TokenRequest::<BlindRsa2048>::tls_deserialize(
+        &mut pv.token_request.as_slice(),
+    )
+    .unwrap();
+    let token_response = public_tokens::TokenResponse::<BlindRsa2048>::tls_deserialize(
+        &mut pv.token_response.as_slice(),
+    )
+    .unwrap();
 
     let issuance = Issuance {
-        token_type: TokenType::Public as u16,
+        token_type: TokenType::PublicRsa2048 as u16,
         sk_s: pv.sk_s,
         pk_s: pv.pk_s,
         token_challenge: pv.token_challenge,
@@ -448,7 +458,7 @@ async fn generate_public_token() -> (Issuance, GenericTokenRequest, GenericToken
 
     (
         issuance,
-        GenericTokenRequest::Public(Box::new(token_request)),
-        GenericTokenResponse::Public(Box::new(token_response)),
+        GenericTokenRequest::PublicRsa2048(Box::new(token_request)),
+        GenericTokenResponse::PublicRsa2048(Box::new(token_response)),
     )
 }

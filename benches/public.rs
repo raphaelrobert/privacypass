@@ -1,6 +1,7 @@
 use privacypass::{
     public_tokens::{
-        TokenRequest, public_key_to_truncated_token_key_id,
+        BlindRsa2048, PublicToken, TokenRequest, TokenResponse,
+        public_key_to_truncated_token_key_id,
         server::{IssuerServer, OriginKeyStore, OriginServer},
     },
     test_utils::{
@@ -11,7 +12,6 @@ use privacypass::{
 
 use blind_rsa_signatures::reexports::rand::CryptoRng;
 use criterion::{Criterion, async_executor::FuturesExecutor};
-use hybrid_array::ArraySize;
 use tokio::runtime::Runtime;
 
 use privacypass::{TokenType, auth::authenticate::TokenChallenge};
@@ -19,27 +19,27 @@ use privacypass::{TokenType, auth::authenticate::TokenChallenge};
 async fn create_public_keypair<R: CryptoRng>(
     rng: &mut R,
     key_store: public_memory_store::IssuerMemoryKeyStore,
-    server: privacypass::public_tokens::server::IssuerServer,
+    server: IssuerServer<BlindRsa2048>,
 ) {
     let _public_key = server.create_keypair(rng, &key_store).await.unwrap();
 }
 
 async fn issue_public_token_response(
     issuer_key_store: public_memory_store::IssuerMemoryKeyStore,
-    server: privacypass::public_tokens::server::IssuerServer,
-    token_request: privacypass::public_tokens::TokenRequest,
-) -> privacypass::public_tokens::TokenResponse {
+    server: IssuerServer<BlindRsa2048>,
+    token_request: TokenRequest<BlindRsa2048>,
+) -> TokenResponse<BlindRsa2048> {
     server
         .issue_token_response(&issuer_key_store, token_request)
         .await
         .unwrap()
 }
 
-async fn redeem_public_token<Nk: ArraySize>(
+async fn redeem_public_token(
     origin_key_store: public_memory_store::OriginMemoryKeyStore,
     nonce_store: MemoryNonceStore,
-    token: privacypass::auth::authorize::Token<Nk>,
-    origin_server: privacypass::public_tokens::server::OriginServer,
+    token: PublicToken<BlindRsa2048>,
+    origin_server: OriginServer<BlindRsa2048>,
 ) {
     origin_server
         .redeem_token(&origin_key_store, &nonce_store, token)
@@ -54,7 +54,7 @@ pub fn criterion_public_benchmark(c: &mut Criterion) {
             || {
                 let rng = blind_rsa_signatures::reexports::rand::rng();
                 let key_store = IssuerMemoryKeyStore::default();
-                let server = IssuerServer::new();
+                let server = IssuerServer::<BlindRsa2048>::new();
                 (rng, key_store, server)
             },
             |(mut rng, key_store, server)| async move {
@@ -69,13 +69,13 @@ pub fn criterion_public_benchmark(c: &mut Criterion) {
             || {
                 let mut rng = blind_rsa_signatures::reexports::rand::rng();
                 let key_store = IssuerMemoryKeyStore::default();
-                let server = IssuerServer::new();
+                let server = IssuerServer::<BlindRsa2048>::new();
 
                 let rt = Runtime::new().unwrap();
                 let public_key = rt
                     .block_on(async { server.create_keypair(&mut rng, &key_store).await.unwrap() });
                 let token_challenge = TokenChallenge::new(
-                    TokenType::Public,
+                    TokenType::PublicRsa2048,
                     "example.com",
                     None,
                     &["example.com".to_string()],
@@ -83,7 +83,7 @@ pub fn criterion_public_benchmark(c: &mut Criterion) {
                 (rng, public_key, token_challenge)
             },
             |(mut rng, public_key, token_challenge)| {
-                TokenRequest::new(&mut rng, public_key, &token_challenge).unwrap();
+                TokenRequest::<BlindRsa2048>::new(&mut rng, public_key, &token_challenge).unwrap();
             },
         );
     });
@@ -94,13 +94,13 @@ pub fn criterion_public_benchmark(c: &mut Criterion) {
             || {
                 let rng = &mut blind_rsa_signatures::reexports::rand::rng();
                 let key_store = IssuerMemoryKeyStore::default();
-                let server = IssuerServer::new();
+                let server = IssuerServer::<BlindRsa2048>::new();
 
                 let rt = Runtime::new().unwrap();
                 let public_key =
                     rt.block_on(async { server.create_keypair(rng, &key_store).await.unwrap() });
                 let token_challenge = TokenChallenge::new(
-                    TokenType::Public,
+                    TokenType::PublicRsa2048,
                     "example.com",
                     None,
                     &["example.com".to_string()],
@@ -121,13 +121,13 @@ pub fn criterion_public_benchmark(c: &mut Criterion) {
             || {
                 let rng = &mut blind_rsa_signatures::reexports::rand::rng();
                 let key_store = IssuerMemoryKeyStore::default();
-                let server = IssuerServer::new();
+                let server = IssuerServer::<BlindRsa2048>::new();
 
                 let rt = Runtime::new().unwrap();
                 let public_key =
                     rt.block_on(async { server.create_keypair(rng, &key_store).await.unwrap() });
                 let token_challenge = TokenChallenge::new(
-                    TokenType::Public,
+                    TokenType::PublicRsa2048,
                     "example.com",
                     None,
                     &["example.com".to_string()],
@@ -157,8 +157,8 @@ pub fn criterion_public_benchmark(c: &mut Criterion) {
                 let origin_key_store = OriginMemoryKeyStore::default();
 
                 let nonce_store = MemoryNonceStore::default();
-                let issuer_server = IssuerServer::new();
-                let origin_server = OriginServer::new();
+                let issuer_server = IssuerServer::<BlindRsa2048>::new();
+                let origin_server = OriginServer::<BlindRsa2048>::new();
                 let rt = Runtime::new().unwrap();
                 let public_key = rt.block_on(async {
                     let public_key = issuer_server
@@ -175,7 +175,7 @@ pub fn criterion_public_benchmark(c: &mut Criterion) {
                 });
 
                 let token_challenge = TokenChallenge::new(
-                    TokenType::Public,
+                    TokenType::PublicRsa2048,
                     "example.com",
                     None,
                     &["example.com".to_string()],
