@@ -133,6 +133,9 @@ impl<CS: PrivateCipherSuite> Server<CS> {
             });
         }
         let batch_size = token_request.blinded_elements.len();
+        if batch_size == 0 {
+            return Err(IssueTokenResponseError::EmptyBatch);
+        }
         if batch_size > self.max_batch_size {
             return Err(IssueTokenResponseError::BatchTooLarge {
                 max: self.max_batch_size,
