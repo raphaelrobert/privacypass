@@ -30,6 +30,26 @@ Add the dependency to your `Cargo.toml`:
 privacypass = "0.2"
 ```
 
+### Features
+
+Token types are gated behind feature flags. They can be individually enabled/disabled. By default, all of them are enabled.
+
+| Feature | Token types | Dependency |
+|---|---|---|
+| `p384` | Privately verifiable and amortized tokens with VOPRF(P-384, SHA-384), type `0x0001` | `p384`, `voprf-ng` |
+| `public-tokens` | Publicly verifiable tokens with Blind RSA, type `0x0002`, and with public metadata, type `0xDA7A` | `blind-rsa-signatures` |
+| `ristretto255` | Privately verifiable and amortized tokens with VOPRF(ristretto255, SHA-512), type `0x0005` | `voprf-ng` |
+| `generic-tokens` | Generic batches of the token types enabled above | |
+
+To build only what you use, disable the default features:
+
+```toml
+[dependencies]
+privacypass = { version = "0.2", default-features = false, features = ["ristretto255"] }
+```
+
+At least one of `p384`, `public-tokens` and `ristretto255` must be enabled.
+
 Privately verifiable token lifecycle (create keypair, challenge, request,
 issue, finalize, redeem):
 

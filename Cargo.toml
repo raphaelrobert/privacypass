@@ -21,20 +21,28 @@ rand = { version = "0.10", features = ["sys_rng"] }
 log = { version = "0.4", features = ["kv"] }
 serde = "1"
 sha2 = "0.11.0"
-subtle = "2"
+subtle = { version = "2", optional = true }
 thiserror = "2"
 tls_codec = { version = "0.5.0", features = ["std", "derive"] }
-voprf = { package = "voprf-ng", version = "=0.6.0", features = ["serde"] }
-p384 = { version = "0.14.0", default-features = false, features = ["oprf"] }
-blind-rsa-signatures = "0.19"
+voprf = { package = "voprf-ng", version = "=0.6.0", default-features = false, features = ["serde"], optional = true }
+p384 = { version = "0.14.0", default-features = false, features = ["oprf"], optional = true }
+blind-rsa-signatures = { version = "0.19", optional = true }
 http = "1"
 typenum = "1"
 nom = "8"
 tokio = { version = "1", features = ["full"], optional = true }
 
 [features]
-default = []
-deterministic-issuance = ["voprf/danger"]
+default = ["generic-tokens", "p384", "public-tokens", "ristretto255"]
+# Generic batches of the token types that the other features enable.
+generic-tokens = []
+# Token type 0x0001: privately verifiable and amortized tokens with VOPRF(P-384, SHA-384).
+p384 = ["dep:p384", "dep:voprf", "dep:subtle"]
+# Token types 0x0002 and 0xDA7A: publicly verifiable tokens with Blind RSA, with and without public metadata.
+public-tokens = ["dep:blind-rsa-signatures"]
+# Token type 0x0005: privately verifiable and amortized tokens with VOPRF(ristretto255, SHA-512).
+ristretto255 = ["voprf/ristretto255-ciphersuite", "dep:voprf", "dep:subtle"]
+deterministic-issuance = ["voprf?/danger"]
 kat = ["deterministic-issuance"]
 test-utils = ["tokio"]
 
